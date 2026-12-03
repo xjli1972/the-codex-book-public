@@ -1,0 +1,725 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2. The Architecture at a Glance | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch01-what-codex-is.html">&larr; 1. What Codex Is</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch03-one-turn.html">3. One Turn, End to End &rarr;</a></nav>
+<main>
+<h1 id="the-architecture-at-a-glance">2. The Architecture at a
+Glance</h1>
+<div class="bigidea">
+<p>Codex is one Rust workspace that ships as one binary. Every client
+reaches the engine through one contract, the app server’s JSON-RPC
+protocol. Behind it, the engine owns conversations, the harness turns
+the model’s requests into confined actions, and persistence and the
+model client sit at the edges. Learn the five layers and the one
+boundary, and every later chapter has a place on the map.</p>
+</div>
+<p><a href="ch01-what-codex-is.html">Chapter 1</a> described what Codex
+does. This chapter describes how the code is arranged to do it. The
+arrangement matters because Codex has many front ends, from the terminal
+to editors to scripts, and they all need the same agent with the same
+safety rules. The repository solves that with a strict shape: a protocol
+boundary that every client crosses, an engine below it that knows
+nothing about terminals or editors, and a set of harness crates that the
+engine calls to act on the machine.</p>
+<p>The chapter first walks the whole-system diagram, then names the five
+layers and the direction their dependencies point. It then explains
+three design moves that make the shape work: one binary that acts as
+several programs, one server that runs in three placements, and one
+protocol that is the only way in. It ends with the numbers that describe
+the code base and the costs of these choices.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch02-codex-architecture.png"
+alt="Every client reaches the engine through the app server: the terminal UI and codex exec use the app-server client, which runs the server in-process or attaches to a shared local daemon over a Unix socket; other clients speak JSON-RPC to the server directly; the server installs extensions and starts turns on the engine, which calls the model client, the tool harness, the OS sandbox, MCP servers, and persistence." />
+<figcaption aria-hidden="true">Every client reaches the engine through
+the app server: the terminal UI and codex exec use the app-server
+client, which runs the server in-process or attaches to a shared local
+daemon over a Unix socket; other clients speak JSON-RPC to the server
+directly; the server installs extensions and starts turns on the engine,
+which calls the model client, the tool harness, the OS sandbox, MCP
+servers, and persistence.</figcaption>
+</figure>
+<p>Read the diagram from the top. The four client boxes are the
+surfaces. The terminal UI and <code>codex exec</code> live inside the
+<code>codex</code> binary and talk through the app-server client, which
+either embeds the app server in the same process or attaches to a shared
+local daemon over a WebSocket carried on a Unix domain socket (UDS). The
+TypeScript SDK does not speak the protocol itself; it spawns
+<code>codex exec</code> and reads its JSON Lines output. The Python SDK
+speaks JSON-RPC to the app server directly. The editor extension and the
+desktop app live outside this repository; the code suggests they are
+clients of the same protocol, since <code>SessionSource</code> defaults
+to <code>VSCode</code>, but this book cannot show their side. Every
+arrow into the engine passes through the app server, which calls
+<code>start_or_steer_turn</code> on a thread. The engine then fans out:
+to the model client and the model provider on the right, to the tool
+harness and the operating-system sandbox below, to Model Context
+Protocol (MCP) servers outside the binary, and to persistence on the
+left. The green path is the main journey of a turn, which <a
+href="ch03-one-turn.html">Chapter 3</a> follows step by step.</p>
+<h2 id="five-layers-in-one-workspace">Five layers in one workspace</h2>
+<p>The workspace manifest <code>codex-rs/Cargo.toml</code> lists 175
+member crates. They hold 2,515,380 lines of Rust in 6,265 files, a count
+this book made at the pinned commit; about 1.29 million of those lines
+sit in files whose path contains “test”. The crates fall into five
+layers plus a ring of extensions. The table names each layer, a few of
+its crates, and what it owns.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Layer</th>
+<th>Representative crates</th>
+<th>Owns</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Shared types</td>
+<td><code>codex-protocol</code>, <code>codex-app-server-protocol</code>,
+<code>codex-config</code>, <code>codex-features</code></td>
+<td>Wire types, items, events, config, flags</td>
+</tr>
+<tr>
+<td>Engine</td>
+<td><code>codex-core</code>, <code>codex-thread-store</code>,
+<code>codex-rollout</code>, <code>codex-history</code></td>
+<td>Threads, sessions, turns, context, compaction</td>
+</tr>
+<tr>
+<td>Harness</td>
+<td><code>codex-tools</code>, <code>codex-apply-patch</code>,
+<code>codex-sandboxing</code>, <code>codex-linux-sandbox</code>,
+<code>codex-execpolicy</code>, <code>codex-network-proxy</code>,
+<code>codex-exec-server</code>, <code>codex-rmcp-client</code></td>
+<td>Tools, edits, confinement, command rules, MCP</td>
+</tr>
+<tr>
+<td>Runtime</td>
+<td><code>codex-app-server</code>,
+<code>codex-app-server-transport</code>,
+<code>codex-app-server-client</code>,
+<code>codex-app-server-daemon</code></td>
+<td>Hosting threads for clients over JSON-RPC</td>
+</tr>
+<tr>
+<td>Surfaces</td>
+<td><code>codex-cli</code>, <code>codex-tui</code>,
+<code>codex-exec</code>, plus <code>sdk/typescript</code> and
+<code>sdk/python</code></td>
+<td>Front ends and entry points</td>
+</tr>
+</tbody>
+</table>
+<p>Two more groups sit beside the layers. The <code>codex-rs/ext/</code>
+directory holds 17 crates: the extension contract
+<code>codex-extension-api</code>, a shared item-types crate, and 15
+extensions built on the contract, such as the goal, memories, web
+search, and Guardian reviewers (Chapter 19). The model and identity
+crates, <code>codex-api</code>, <code>codex-model-provider</code>, and
+<code>codex-login</code>, connect the engine to model providers and to
+sign-in (Chapters 6 and 25). A further 30 small crates under
+<code>utils/</code> hold shared helpers.</p>
+<h3 id="dependencies-point-at-the-protocol">Dependencies point at the
+protocol</h3>
+<p>The direction of dependencies tells you who knows about whom.
+<code>codex-protocol</code>, the crate of shared wire types, is a normal
+dependency of 83 workspace crates, the most of any crate.
+<code>codex-core</code>, the engine, is a dependency of only 19 crates,
+most of them the app server, its client, <code>codex exec</code>, and
+extensions. <code>codex-app-server</code> is a dependency of just three:
+<code>codex-app-server-client</code>, <code>codex-cli</code>, and
+<code>codex-exec-server-cli</code>. Only <code>codex-exec</code> and
+<code>codex-tui</code> take <code>codex-app-server-client</code> as a
+normal dependency.</p>
+<p>The most telling fact is a negative one. <code>codex-tui</code>,
+which at 576,883 lines is the largest crate in the workspace, slightly
+larger than <code>codex-core</code> at 569,876, does not depend on
+<code>codex-core</code> at all. The terminal UI reaches the engine only
+through <code>codex-app-server-client</code>. A short module in that
+client crate, <code>legacy_core</code>, still re-exports some engine
+configuration types, and its doc comment says why: it “exists so clients
+can remove a direct <code>codex-core</code> dependency while legacy
+startup/config paths are migrated to RPCs.” The migration is nearly
+done.</p>
+<p>The engine, in turn, points “up” at two crates:
+<code>codex-app-server-protocol</code> and
+<code>codex-extension-api</code>. That looks backwards for a layered
+design, but it is deliberate. The engine emits items and accepts
+extensions in the shapes those crates define, so the protocol and the
+extension contract stay the single source of truth for both sides.</p>
+<h2 id="one-binary-many-programs">One binary, many programs</h2>
+<p>Codex ships as one native executable named <code>codex</code>. The
+npm package <code>@openai/codex</code> is only a launcher: its script
+<code>codex-cli/bin/codex.js</code> maps the platform to one of six
+packages, such as <code>@openai/codex-darwin-arm64</code>, finds the
+native binary inside it, and, outside Windows, replaces the Node process
+with it when Node supports <code>process.execve</code>. Linux builds use
+the statically linked musl targets, so one Linux binary runs on most
+distributions.</p>
+<p>The single binary plays several roles through a multicall trick that
+Unix tools such as BusyBox made familiar: the program looks at the name
+it was started under, <code>argv[0]</code>, and at its first argument,
+and becomes a different tool. The <code>codex-arg0</code> crate
+implements it, and every entry point runs it before anything else. The
+dispatch in <code>codex-rs/arg0/src/lib.rs</code> reads:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">fn</span> arg0_dispatch() <span class="op">-&gt;</span> <span class="dt">Option</span><span class="op">&lt;</span>Arg0PathEntryGuard<span class="op">&gt;</span> <span class="op">{</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">// ...</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> exe_name <span class="op">==</span> CODEX_LINUX_SANDBOX_ARG0 <span class="op">{</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>        <span class="co">// Safety: [`run_main`] never returns.</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>        <span class="pp">codex_linux_sandbox::</span>run_main()<span class="op">;</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span> <span class="cf">else</span> <span class="cf">if</span> exe_name <span class="op">==</span> APPLY_PATCH_ARG0 <span class="op">||</span> exe_name <span class="op">==</span> MISSPELLED_APPLY_PATCH_ARG0 <span class="op">{</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>        <span class="pp">codex_apply_patch::</span>main()<span class="op">;</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>    <span class="kw">let</span> argv1 <span class="op">=</span> args<span class="op">.</span>next()<span class="op">.</span>unwrap_or_default()<span class="op">;</span></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> argv1 <span class="op">==</span> <span class="pp">codex_sandboxing::</span>CODEX_WINDOWS_MXC_ARG1 <span class="op">{</span></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>        <span class="pp">codex_sandboxing::</span>run_windows_mxc_main()<span class="op">;</span></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>    <span class="at">#[</span>cfg<span class="at">(</span>unix<span class="at">)]</span></span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> argv1 <span class="op">==</span> CODEX_ARG0_EXEC_HELPER_ARG1 <span class="op">{</span></span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>        <span class="pp">codex_exec_server::</span>run_arg0_exec_helper_main()<span class="op">;</span></span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> argv1 <span class="op">==</span> CODEX_FS_HELPER_ARG1 <span class="op">{</span></span>
+<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>        <span class="pp">codex_exec_server::</span>run_fs_helper_main()<span class="op">;</span></span>
+<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>    <span class="co">// ...</span></span>
+<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>Started as <code>codex-linux-sandbox</code>, the binary becomes the
+Linux sandbox helper. Started as <code>apply_patch</code> or the common
+misspelling <code>applypatch</code>, it becomes the patch tool. With one
+of five hidden first arguments it becomes a file-system helper, an exec
+helper, the patch tool, or one of two Windows sandbox wrappers. To make
+the names resolvable, <code>prepare_aliases_in_home</code> creates a
+locked temporary directory under
+<code>CODEX_HOME/tmp/arg0-&lt;os&gt;</code>, links those names to the
+running executable, and puts the directory on <code>PATH</code>; Windows
+gets <code>.bat</code> shims instead of links.</p>
+<p>Why go to this trouble? Because the harness often needs to run a
+small trusted program inside a confined child process. A sandboxed
+command cannot reach the parent’s memory, so the parent re-executes
+itself under a helper name and lets the child do the work. One binary
+means the helper is always present and always the same version as the
+engine that started it. The cost is some path manipulation at startup,
+and a rule that this dispatch must run before any other thread starts.
+The dispatch also loads <code>~/.codex/.env</code> but drops every key
+that begins with <code>CODEX_</code>, so a stray file cannot reconfigure
+Codex itself. It then runs the real main function on a thread with a 16
+MiB stack (<code>THREAD_STACK_SIZE_BYTES</code>).</p>
+<p>With no subcommand, <code>codex</code> launches the terminal UI;
+<code>codex exec</code> (alias <code>e</code>) runs headless;
+<code>codex app-server</code> runs the protocol server; and the
+remaining subcommands, 29 in all, manage sign-in, MCP servers, plugins,
+sandboxes, and sessions. <a href="ch01-what-codex-is.html">Chapter 1</a>
+lists the user-facing ones.</p>
+<h2 id="one-server-three-placements">One server, three placements</h2>
+<p>The app server is a library as much as a process. The client crate
+wraps it in an enum with three variants, defined in
+<code>codex-rs/app-server-client/src/lib.rs</code>:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">enum</span> AppServerClient <span class="op">{</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>    Cloud(CloudClient)<span class="op">,</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>    InProcess(InProcessAppServerClient)<span class="op">,</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>    Remote(RemoteAppServerClient)<span class="op">,</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>The <code>InProcess</code> and <code>Remote</code> variants carry the
+same requests, notifications, and server-to-client requests, so a front
+end does not change its code when the server moves. The table compares
+the placements.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Placement</th>
+<th>Who uses it by default</th>
+<th>Transport</th>
+<th>Lifetime</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>In-process</td>
+<td><code>codex exec</code></td>
+<td>Tokio channels in one process</td>
+<td>Ends with the command</td>
+</tr>
+<tr>
+<td>Local daemon</td>
+<td>The terminal UI</td>
+<td>WebSocket frames over a Unix socket</td>
+<td>Shared, outlives one window</td>
+</tr>
+<tr>
+<td>Remote</td>
+<td><code>--remote</code>, remote control</td>
+<td>WebSocket or Unix socket to another host</td>
+<td>Managed elsewhere</td>
+</tr>
+</tbody>
+</table>
+<p>The <code>Cloud</code> variant is different: it talks to hosted Codex
+Cloud threads over the gRPC protocol and is selected by the
+<code>--cloud</code> flag. The open-source repository holds only its
+client.</p>
+<p>The terminal UI’s default surprises many readers. With the
+<code>daemon_auto_start</code> feature, which is STABLE and on by
+default, the TUI starts or reuses a shared app-server daemon and
+attaches to it. It falls back to an embedded in-process server only when
+an exclusion applies, such as <code>--no-daemon</code>, a
+<code>--profile</code>, or most <code>-c</code> overrides. The
+exclusions appear to share one theme: each is a setting that one window
+needs privately, which a shared daemon could not honor. <a
+href="ch22-tui.html">Chapter 22</a> walks the decision.
+<code>codex exec</code>, by contrast, always embeds the server unless
+you pass <code>--remote</code>.</p>
+<h3 id="the-in-process-path-keeps-the-envelope">The in-process path
+keeps the envelope</h3>
+<p>An embedded server could have skipped the protocol and called the
+engine directly. It does not. The module comment in
+<code>codex-rs/app-server/src/in_process.rs</code> explains that
+requests travel as typed values, “yet responses still come back through
+the same JSON-RPC result envelope that <code>MessageProcessor</code>
+uses for stdio and websocket transports. This keeps in-process behavior
+aligned with app-server rather than creating a second execution
+contract.” The cost is a little serialization work. The benefit is that
+the terminal UI, <code>codex exec</code>, and an editor extension all
+exercise the same code path, so a fix for one is a fix for all.</p>
+<p>The in-process client also shows a concurrency rule that recurs
+throughout Codex. Commands from the front end go into a bounded channel,
+which applies backpressure. Events from the server go into an unbounded
+but ordered channel. A comment beside that channel records why: an
+earlier bounded event queue “can deadlock a foreground request whose
+response is behind unread notifications.” If the reader of events is
+busy waiting for a response, and the response is queued behind events
+nobody is reading, both sides wait forever. Making only the local event
+queue unbounded removes the cycle while keeping the rest of the system
+bounded.</p>
+<h2 id="the-protocol-is-the-only-way-in">The protocol is the only way
+in</h2>
+<p>Every placement speaks the same protocol, which <a
+href="ch21-app-server.html">Chapter 21</a> covers in depth. It is
+JSON-RPC with one deliberate difference stated at the top of
+<code>codex-rs/app-server-protocol/src/rpc.rs</code>: “We do not do true
+JSON-RPC 2.0, as we neither send nor expect the”jsonrpc”: “2.0” field.”
+One macro table declares 194 client methods (81 marked experimental), 89
+server notifications, and 8 server-to-client requests. Five of those 8
+requests are how the engine asks a human for something, such as approval
+to run a command or apply a file change; the other three ask the client
+to run a dynamic tool, refresh ChatGPT tokens, or generate an
+attestation. The same table generates Rust types, TypeScript types, and
+JSON Schema, so the Python SDK’s models and the editor clients’ types
+come from one definition.</p>
+<p>The protocol also carries the conversation model that the rest of
+this book uses. A client starts a thread (<code>thread/start</code>),
+starts turns on it (<code>turn/start</code>), and receives a stream of
+item notifications as the agent works: an item started, deltas while it
+streams, an item completed, and finally the turn completed. <a
+href="ch04-threads-sessions.html">Chapter 4</a> shows how those items
+come from the engine’s own event stream.</p>
+<h2 id="inside-the-engine-box">Inside the engine box</h2>
+<p>The single “Engine” box in the diagram holds most of the machinery
+that Parts II and III describe. A short map helps before diving in.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Component</th>
+<th>Main type</th>
+<th>What it does</th>
+<th>Chapter</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Thread registry</td>
+<td><code>ThreadManager</code></td>
+<td>Creates, resumes, forks, and stops threads</td>
+<td>4</td>
+</tr>
+<tr>
+<td>Thread handle</td>
+<td><code>CodexThread</code></td>
+<td>Public handle; submits input, reads state</td>
+<td>4</td>
+</tr>
+<tr>
+<td>Session</td>
+<td><code>Session</code></td>
+<td>One submission loop per thread; owns history and the active
+turn</td>
+<td>4, 5</td>
+</tr>
+<tr>
+<td>Turn loop</td>
+<td><code>run_turn</code></td>
+<td>Samples the model, runs tools, decides whether to continue</td>
+<td>5</td>
+</tr>
+<tr>
+<td>Model client</td>
+<td><code>ModelClient</code></td>
+<td>Builds Responses API requests and parses the stream</td>
+<td>6</td>
+</tr>
+<tr>
+<td>Context</td>
+<td><code>ContextManager</code></td>
+<td>Holds history; renders world state and diffs</td>
+<td>7, 8</td>
+</tr>
+<tr>
+<td>Tools</td>
+<td><code>ToolRouter</code></td>
+<td>Maps model calls to handlers, approvals, and sandboxes</td>
+<td>9 to 12</td>
+</tr>
+<tr>
+<td>Recorder</td>
+<td><code>RolloutRecorder</code></td>
+<td>Appends every item and event to the thread’s log</td>
+<td>24</td>
+</tr>
+</tbody>
+</table>
+<p>Each <code>Session</code> runs one submission loop: a single task
+that receives submissions from a bounded queue and emits events on an
+unbounded one. That is the actor pattern, and it gives each conversation
+a single owner for its state. <a
+href="ch04-threads-sessions.html">Chapter 4</a> explains it, and <a
+href="ch05-turn-loop.html">Chapter 5</a> follows the turn loop that the
+actor starts.</p>
+<h2 id="the-app-server-assembles-the-extensions">The app server
+assembles the extensions</h2>
+<p>The app server, not the engine, decides which extensions a thread
+gets. <code>codex-rs/app-server/src/extensions.rs</code> builds an
+<code>ExtensionRegistryBuilder</code> and calls each extension crate’s
+<code>install</code> function: queue, history notes, the agent message
+board, goals, git attribution, two Guardian generations, memories, MCP,
+web search, image generation, and skills. Some are conditional. The
+multi-environment copy-file extension is installed only when its feature
+is enabled, and when <code>guardianv3</code> is off the app server
+installs only a shadow of the third-generation Guardian, which stays
+idle unless <code>guardianv3.shadow_enabled</code> and
+<code>guardianv2</code>, both off by default, are on. Because extensions
+plug in at the runtime layer, a feature such as goals or memories can
+ship, change, or be removed without editing the engine’s turn loop. <a
+href="ch19-extension-api.html">Chapter 19</a> describes the
+registry.</p>
+<h2 id="the-system-by-the-numbers">The system by the numbers</h2>
+<p>The table collects the counts that describe the code base at the
+pinned commit. Counts marked “computed” were made by this book with
+scripts over the source.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Measure</th>
+<th>Value</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Workspace member crates</td>
+<td>175</td>
+<td><code>codex-rs/Cargo.toml</code></td>
+</tr>
+<tr>
+<td>Rust source lines (computed)</td>
+<td>2,515,380 in 6,265 files</td>
+<td>Count over <code>codex-rs</code></td>
+</tr>
+<tr>
+<td>Largest crates (computed)</td>
+<td><code>codex-tui</code> 576,883 lines; <code>codex-core</code>
+569,876</td>
+<td>Count over each crate</td>
+</tr>
+<tr>
+<td>Crates depending on <code>codex-protocol</code> (computed)</td>
+<td>83</td>
+<td>Manifests</td>
+</tr>
+<tr>
+<td>Crates depending on <code>codex-core</code> (computed)</td>
+<td>19</td>
+<td>Manifests</td>
+</tr>
+<tr>
+<td>App-server client methods</td>
+<td>194, of which 81 experimental</td>
+<td>Protocol macro tables</td>
+</tr>
+<tr>
+<td>Server notifications and server requests</td>
+<td>89 and 8</td>
+<td>Protocol macro tables</td>
+</tr>
+<tr>
+<td>Feature flag specs</td>
+<td>237</td>
+<td><code>codex-rs/features/src/lib.rs</code></td>
+</tr>
+<tr>
+<td>Commits since the first, 2025-04-16 (computed)</td>
+<td>14,582</td>
+<td><code>git log</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="design-choices-and-their-costs">Design choices and their
+costs</h2>
+<p>Four choices give Codex its shape, and each has a price.</p>
+<p><strong>The protocol as the only engine boundary.</strong> Every
+surface shares one contract, so the terminal UI, scripts, and editors
+behave alike, and new clients need no engine changes. The price is an
+envelope on every in-process call and a long migration, still visible in
+<code>legacy_core</code>, to move old configuration paths onto RPCs.</p>
+<p><strong>One binary that becomes its own helpers.</strong> Sandboxed
+helpers are always present and always version-matched. The price is
+startup work under <code>CODEX_HOME</code> and platform-specific
+shims.</p>
+<p><strong>One server in three placements.</strong> A shared daemon lets
+several windows share threads and background work, and the same server
+runs embedded or remote. The price is two startup paths to test and a
+set of exclusions that send some launches back to an embedded
+server.</p>
+<p><strong>Extensions at the runtime layer.</strong> Features enter
+through a registry rather than through edits to the turn loop. The price
+is an upward dependency from the engine to the extension contract, and
+one more indirection to trace when you debug.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong>
+<code>daemon_auto_start</code>: STABLE, on by default (the TUI attaches
+to a shared local daemon). <code>daemon_updates</code>: STABLE, on by
+default. <code>tui_app_server</code>: REMOVED with default on, meaning
+the move of the TUI onto the app server is complete and no longer
+switchable. <code>guardianv3</code>: UNDER DEVELOPMENT, off by default
+(the app server installs its shadow mode).
+<code>multi_env_copy_file</code>: UNDER DEVELOPMENT, off by default.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The TUI prints a hint to rerun with <code>--no-daemon</code></td>
+<td>The shared daemon failed to start or answer</td>
+<td>Rerun with <code>--no-daemon</code>; inspect
+<code>CODEX_HOME/app-server-control/</code></td>
+</tr>
+<tr>
+<td>A <code>-c</code> override seems ignored in one window</td>
+<td>The launch fell back to an embedded server, or the daemon was
+reused</td>
+<td>Look for the daemon exclusion rules in
+<code>codex-rs/tui/src/daemon_startup.rs</code></td>
+</tr>
+<tr>
+<td>A sandboxed helper fails with “command not found”</td>
+<td>The <code>arg0</code> aliases were not created under
+<code>CODEX_HOME/tmp</code></td>
+<td>Check that <code>CODEX_HOME</code> is not inside the system
+temporary directory</td>
+</tr>
+<tr>
+<td>A client receives an error about the experimental API</td>
+<td>The method is marked experimental and the client did not opt in</td>
+<td>Send <code>capabilities.experimentalApi</code> in
+<code>initialize</code></td>
+</tr>
+<tr>
+<td>A variable from <code>~/.codex/.env</code> has no effect</td>
+<td>Keys starting with <code>CODEX_</code> are dropped by design</td>
+<td>Set it in the real environment instead</td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Workspace members</td>
+<td><code>codex:codex-rs/Cargo.toml</code></td>
+<td><code>members</code></td>
+</tr>
+<tr>
+<td>Multicall dispatch</td>
+<td><code>codex:codex-rs/arg0/src/lib.rs</code></td>
+<td><code>arg0_dispatch</code></td>
+</tr>
+<tr>
+<td>npm launcher platform table</td>
+<td><code>codex:codex-cli/bin/codex.js</code></td>
+<td><code>PLATFORM_PACKAGE_BY_TARGET</code></td>
+</tr>
+<tr>
+<td>Client placements</td>
+<td><code>codex:codex-rs/app-server-client/src/lib.rs</code></td>
+<td><code>pub enum AppServerClient</code></td>
+</tr>
+<tr>
+<td>In-process server contract</td>
+<td><code>codex:codex-rs/app-server/src/in_process.rs</code></td>
+<td><code>second execution contract</code></td>
+</tr>
+<tr>
+<td>Protocol wire note</td>
+<td><code>codex:codex-rs/app-server-protocol/src/rpc.rs</code></td>
+<td><code>neither send nor expect</code></td>
+</tr>
+<tr>
+<td>Extension assembly</td>
+<td><code>codex:codex-rs/app-server/src/extensions.rs</code></td>
+<td><code>ExtensionRegistryBuilder</code></td>
+</tr>
+<tr>
+<td>Daemon auto-start flag</td>
+<td><code>codex:codex-rs/features/src/lib.rs</code></td>
+<td><code>daemon_auto_start</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Which crate does the terminal UI depend on to reach the
+engine?</strong><br />
+<code>codex-app-server-client</code>; <code>codex-tui</code> has no
+dependency on <code>codex-core</code>.</p>
+<p><strong>What does the <code>arg0</code> crate let one binary
+do?</strong><br />
+Act as <code>apply_patch</code>, the Linux sandbox helper, and other
+helpers, chosen by the start name or a hidden first argument.</p>
+<p><strong>What are the three in-process, daemon, and remote placements
+for, and which does the TUI use by default?</strong><br />
+They run the same app server embedded, shared on the machine, or on
+another host; the TUI attaches to the local daemon by default.</p>
+<p><strong>Why is the in-process event channel unbounded when commands
+are bounded?</strong><br />
+A bounded event queue could deadlock a request whose response waits
+behind unread notifications.</p>
+<p><strong>How does the protocol differ from strict JSON-RPC
+2.0?</strong><br />
+It neither sends nor expects the <code>"jsonrpc": "2.0"</code>
+field.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch01-what-codex-is.html">&larr; 1. What Codex Is</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch03-one-turn.html">3. One Turn, End to End &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12. Code Mode and the Other Tools | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch11-apply-patch.html">&larr; 11. Editing Files with apply_patch</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch13-approvals.html">13. Approvals and Permission Profiles &rarr;</a></nav>
+<main>
+<h1 id="code-mode-and-the-other-tools">12. Code Mode and the Other
+Tools</h1>
+<div class="bigidea">
+<p>Code mode gives the model two tools in place of many:
+<code>exec</code> runs model-written JavaScript in a fresh V8 isolate
+inside a separate host process, and <code>wait</code> resumes a script
+that outlived its time slice. Every tool the script calls comes back to
+core and takes the normal tool path, with the same hooks, approvals, and
+sandbox. The other tools in this chapter are small, and each answers one
+need: a plan, an image, a question, a search, or a function the client
+supplies.</p>
+</div>
+<p><a href="ch09-tool-system.html">Chapters 9</a> to 11 covered the tool
+router, commands, and file edits. Code mode comes next, because it
+changes how the model sees every other tool and because 13 of the 14
+bundled models use it. The second half compares the remaining tools: the
+plan, images, questions to the user, web search, file search, MCP
+resources, and dynamic tools.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch12-code-mode.png"
+alt="The model sends JavaScript to the exec handler in the Codex core process; a gRPC session carries Execute and Wait calls over HTTP/2 on the stdio pipes of a separate host process, where the host server runs each cell in its own V8 isolate; when the script awaits a method on the tools object, the host streams a ToolCall back to core, which dispatches it through the normal tool runtime and handlers with source CodeMode." />
+<figcaption aria-hidden="true">The model sends JavaScript to the exec
+handler in the Codex core process; a gRPC session carries Execute and
+Wait calls over HTTP/2 on the stdio pipes of a separate host process,
+where the host server runs each cell in its own V8 isolate; when the
+script awaits a method on the tools object, the host streams a ToolCall
+back to core, which dispatches it through the normal tool runtime and
+handlers with source CodeMode.</figcaption>
+</figure>
+<p>Two processes split the work. Core keeps every capability, including
+the tool handlers with their approvals and sandbox. The host child
+process keeps only computation: a gRPC server and one V8 isolate per
+running cell. When a script calls
+<code>await tools.exec_command(...)</code>, the call crosses back to
+core as a <code>ToolCall</code> message, and core runs it exactly as it
+would run a direct call, tagged with
+<code>ToolCallSource::CodeMode</code>. The script never touches a file,
+a socket, or a process on its own.</p>
+<h2 id="code-mode">Code mode</h2>
+<h3 id="what-the-model-sees">What the model sees</h3>
+<p><code>exec</code> is a freeform tool, like <code>apply_patch</code>
+(see <a href="ch11-apply-patch.html">Chapter 11</a>). Its grammar,
+defined in <code>create_code_mode_tool</code> in
+<code>codex-rs/core/src/tools/code_mode/execute_spec.rs</code>, accepts
+any source text with an optional first-line pragma:</p>
+<pre class="text"><code>start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/</code></pre>
+<p>The description, built in
+<code>codex-rs/code-mode-protocol/src/description.rs</code>, sets the
+contract. Each call is evaluated “in a fresh V8 isolate as an async
+module”, with “no Node, no file system, no network access, no console”.
+Nested tools hang off a global <code>tools</code> object under
+normalized JavaScript names, for example
+<code>tools.mcp__ologs__get_profile</code>. Helpers include
+<code>text()</code> and <code>image()</code> to append output,
+<code>store()</code> and <code>load()</code> to keep values across
+calls, <code>notify()</code>, <code>yield_control()</code>,
+<code>exit()</code>, <code>setTimeout()</code>, and
+<code>ALL_TOOLS</code> for metadata. The pragma can set
+<code>yield_time_ms</code> and <code>max_output_tokens</code>. Core
+fills a missing <code>yield_time_ms</code> from
+<code>CodeModeConfig</code>, whose default is 30,000 ms, and the
+description states that value; <code>max_output_tokens</code> defaults
+to 10,000.</p>
+<p><code>wait</code> is an ordinary function tool with
+<code>cell_id</code>, <code>yield_time_ms</code>,
+<code>max_tokens</code>, and <code>terminate</code>. The model uses it
+only after <code>exec</code> answers
+<code>Script running with cell ID ...</code>. It returns only the output
+produced since the last yield, or the final result.</p>
+<h3 id="three-tool-modes">Three tool modes</h3>
+<p><code>ToolMode</code> has three values: <code>Direct</code>,
+<code>CodeMode</code>, and <code>CodeModeOnly</code>.
+<code>requested_tool_mode</code> in
+<code>codex-rs/core/src/tools/mod.rs</code> takes the model catalog’s
+<code>tool_mode</code> first, then the <code>code_mode_only</code> flag,
+then the <code>code_mode</code> flag, and falls back to
+<code>Direct</code>. Because the catalog wins, the 13 bundled models
+that set <code>code_mode_only</code> run in code mode whatever the flags
+say.</p>
+<p>In <code>CodeMode</code>, <code>exec</code> and <code>wait</code>
+join the tool list and every other tool stays directly callable. In
+<code>CodeModeOnly</code>, every tool with <code>Direct</code> exposure
+leaves the direct list and is reachable only as
+<code>tools.&lt;name&gt;</code> inside a script. Tools exposed as
+<code>DirectModelOnly</code>, such as <code>request_user_input</code>,
+stay direct, and the <code>direct_only_tool_namespaces</code> setting
+keeps chosen namespaces that way. The plan step also removes any other
+registered tool named <code>exec</code> or <code>wait</code> and records
+it as a name collision, because code mode owns both names.</p>
+<p>The two modes fail differently. When the host is unavailable,
+<code>effective_tool_mode</code> downgrades <code>CodeMode</code> to
+<code>Direct</code>, unless <code>disable_in_process_fallback</code> is
+set. <code>CodeModeOnly</code> never downgrades: <code>exec</code> stays
+the only route to most tools, a session cannot open, and the user sees a
+warning that ends “Code mode will fail closed; enable
+<code>features.code_mode_host</code> and install
+<code>codex-code-mode-host</code>.”</p>
+<h3 id="a-worked-example">A worked example</h3>
+<p>A test in <code>codex-rs/core/tests/suite/code_mode.rs</code> runs a
+script in three phases. Trimmed to its core, the model’s
+<code>exec</code> input is:</p>
+<pre class="text"><code>text((await tools.exec_command({cmd: &quot;printf &#39;phase 1&#39;&quot;})).output);
+yield_control();
+// waits for a test gate here
+text((await tools.exec_command({cmd: &quot;printf &#39;phase 2&#39;&quot;})).output);
+yield_control();
+// waits for a second gate here
+text((await tools.exec_command({cmd: &quot;printf &#39;phase 3&#39;&quot;})).output);</code></pre>
+<p>The first <code>custom_tool_call_output</code> holds two items: a
+header matching
+<code>Script running with cell ID \d+\nWall time \d+\.\d seconds\nOutput:\n</code>,
+then the text <code>phase 1</code>. The model then calls
+<code>wait</code> with
+<code>{"cell_id": "&lt;id&gt;", "yield_time_ms": 10000}</code> and
+receives the same header with <code>phase 2</code>. A second
+<code>wait</code> returns <code>Script completed</code> with
+<code>phase 3</code>, and the cell closes. Each nested
+<code>exec_command</code> result reaches the script as JSON with
+<code>chunk_id</code>, <code>wall_time_seconds</code>,
+<code>exit_code</code>, <code>session_id</code>,
+<code>original_token_count</code>, and <code>output</code>, so
+<code>.output</code> works directly.</p>
+<h3 id="the-host-process-and-the-tool-bridge">The host process and the
+tool bridge</h3>
+<p>At startup, <code>ThreadManager</code> builds a
+<code>ProcessOwnedGrpcCodeModeSessionProvider</code> when the
+<code>code_mode_host</code> flag is on or
+<code>disable_in_process_fallback</code> is set; otherwise it installs
+<code>DisabledCodeModeSessionProvider</code>. The host program path
+comes from the install layout. <code>HostConnection::spawn</code> in
+<code>codex-rs/core/src/code_mode_host.rs</code> starts it as
+<code>codex-code-mode-host --listen grpc+stdio://</code>, with piped
+standard input and output, Codex-internal secrets removed from its
+environment, its own process group on Unix, and kill-on-drop. Sessions
+share one lazy HTTP/2 connection over those pipes. A doc comment adds
+that only session admission can replace a dead host, and that an idle
+host is kept briefly for reuse; <code>HOST_IDLE_GRACE</code> is 5
+seconds.</p>
+<p>The wire contract is the <code>CodeModeHost</code> service in
+<code>codex-rs/code-mode-protocol/src/grpc/codex.code_mode.v1.proto</code>.
+<code>OpenSession</code> leases a session. <code>Execute</code> streams
+<code>ExecutionStarted</code> and then one outcome when the cell yields,
+completes, or is terminated; <code>Wait</code> and
+<code>Terminate</code> act on a running cell. The tool bridge is a pair
+of calls. <code>SubscribeToToolCalls</code> is a stream on which the
+host sends core one <code>ToolCall</code> per nested invocation, and
+<code>CompleteToolCall</code> returns each result. A proto comment
+explains why each result gets its own call: every result rides its own
+HTTP/2 stream, “preventing a large response from blocking unrelated tool
+completions”.</p>
+<p>On the core side, <code>submit_nested_tool</code> in
+<code>codex-rs/core/src/tools/code_mode/mod.rs</code> turns the message
+into a normal <code>ToolCall</code>. A function tool takes an object,
+which becomes a <code>Function</code> payload; a freeform tool takes a
+string, which becomes a <code>Custom</code> payload. So
+<code>tools.apply_patch("*** Begin Patch\n...")</code> reaches the patch
+handler of <a href="ch11-apply-patch.html">Chapter 11</a>. A call to
+<code>exec</code> itself is refused with
+<code>exec cannot invoke itself</code>. The call then goes through
+<code>handle_tool_call_with_source</code> with
+<code>ToolCallSource::CodeMode { cell_id, runtime_tool_call_id }</code>,
+so hooks, approvals, and the sandbox apply as they do for a direct
+call.</p>
+<p>Inside the host, <code>code-mode-runtime</code> starts each cell on
+its own thread with a new <code>v8::Isolate</code>, passes in the stored
+values, and parks a promise resolver for every pending tool call until
+core answers. The crate links V8 with its <code>v8_enable_sandbox</code>
+feature. Core starts the host as a plain child process; the isolation
+this chapter can show comes from V8 and from the missing file, network,
+and console APIs. The host limits itself to 2,048 active cells, and the
+protocol allows 4,096 pending delegate calls; a comment notes that one
+host “is shared by independent chats and all their subagents”.</p>
+<p>Five crates carry code mode. The table names each one’s role.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Crate</th>
+<th>Role</th>
+<th>Key item</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>code-mode</code></td>
+<td>Core’s client side of the gRPC protocol</td>
+<td><code>GrpcCodeModeSessionProvider</code></td>
+</tr>
+<tr>
+<td><code>code-mode-host</code></td>
+<td>Host binary and gRPC server</td>
+<td><code>MAX_ACTIVE_CELLS</code></td>
+</tr>
+<tr>
+<td><code>code-mode-runtime</code></td>
+<td>V8 cells, timers, stored values</td>
+<td><code>InProcessCodeModeSession</code></td>
+</tr>
+<tr>
+<td><code>code-mode-protocol</code></td>
+<td>Proto, tool names, descriptions</td>
+<td><code>PUBLIC_TOOL_NAME</code></td>
+</tr>
+<tr>
+<td><code>v8-poc</code></td>
+<td>Proof of concept, “reserved for future V8 experiments”</td>
+<td><code>embedded_v8_version</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="why-a-harness-wants-code-execution-as-a-mode">Why a harness
+wants code execution as a mode</h3>
+<p>The <code>exec</code> description states the purpose: “Run JavaScript
+code to orchestrate/compose tool calls”. What follows is the book’s
+reading of that design, not a measurement. With direct tools, each call
+costs a round trip through the model. A script can call ten tools in a
+loop, await several at once, filter the results, and return only what
+<code>text()</code> prints; unprinted output never enters the context
+window. <code>store()</code> and <code>load()</code> keep state between
+calls, and a long job yields and resumes with <code>wait</code> instead
+of holding the turn.</p>
+<p>The costs are concrete. Code mode adds a process, a gRPC hop, and a
+V8 build to the install. <code>exec</code> and <code>wait</code> keep
+the default <code>supports_parallel_tool_calls</code> of
+<code>false</code>, so each takes the exclusive side of the tool lock
+(see <a href="ch09-tool-system.html">Chapter 9</a>). And in
+<code>CodeModeOnly</code>, a missing host binary leaves the model with
+no route to most of its tools.</p>
+<h2 id="the-other-tools">The other tools</h2>
+<h3 id="comparison">Comparison</h3>
+<p>The table compares the remaining tools by wire kind, parallel safety,
+and gate. “Parallel-safe” means the handler returns <code>true</code>
+from <code>supports_parallel_tool_calls</code>, so the call takes the
+shared side of the tool lock.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Tool</th>
+<th>Wire kind</th>
+<th>Parallel-safe</th>
+<th>Gate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>exec</code>, <code>wait</code></td>
+<td>custom, function</td>
+<td>No</td>
+<td>Catalog <code>tool_mode</code>, or <code>code_mode</code> flags</td>
+</tr>
+<tr>
+<td><code>update_plan</code></td>
+<td>function</td>
+<td>No</td>
+<td><code>[tools.update_plan]</code>, off by default</td>
+</tr>
+<tr>
+<td><code>view_image</code></td>
+<td>function</td>
+<td>Yes</td>
+<td><code>view_image</code> flag; image-capable model</td>
+</tr>
+<tr>
+<td><code>request_user_input</code></td>
+<td>function, direct only</td>
+<td>No</td>
+<td>On by default; Plan mode by default</td>
+</tr>
+<tr>
+<td><code>web_search</code></td>
+<td>hosted <code>web_search</code></td>
+<td>Runs on server</td>
+<td>Provider capability; not Responses Lite</td>
+</tr>
+<tr>
+<td><code>web.run</code></td>
+<td>namespace function</td>
+<td>Yes</td>
+<td><code>standalone_web_search</code>, or Responses Lite</td>
+</tr>
+<tr>
+<td>MCP resource tools</td>
+<td>function</td>
+<td>Yes</td>
+<td>MCP servers, or <code>CodeModeOnly</code></td>
+</tr>
+<tr>
+<td>Dynamic tools</td>
+<td>function or namespace</td>
+<td>Yes</td>
+<td>Client sends <code>dynamicTools</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="update_plan">update_plan</h3>
+<p>The plan tool is a checklist the model keeps for the user.
+<code>create_update_plan_tool</code> in <code>plan_spec.rs</code> takes
+a required <code>plan</code>, a list of items with <code>step</code> and
+<code>status</code> (<code>pending</code>, <code>in_progress</code>, or
+<code>completed</code>), and an optional <code>explanation</code>; the
+description adds “At most one step can be in_progress at a time.” The
+handler emits <code>EventMsg::PlanUpdate</code>, which clients render,
+and answers the model with “Plan updated”. It refuses in Plan mode:
+“update_plan is a TODO/checklist tool and is not allowed in Plan mode”.
+At this commit the tool is opt-in.
+<code>resolve_update_plan_enabled</code> returns true only for
+<code>[tools.update_plan]</code> with <code>enabled = true</code>, and a
+config test checks that an empty file yields <code>false</code>.</p>
+<h3 id="view_image">view_image</h3>
+<p><code>view_image</code> loads a local image into the conversation. It
+requires <code>path</code>, adds <code>environment_id</code> for
+multi-environment turns, and offers <code>detail</code>
+(<code>high</code> or <code>original</code>) only when the model
+supports original detail and the unified image budget is off. The
+handler refuses when the model’s input modalities lack images, reads the
+file through the environment’s filesystem with a sandbox context, and
+returns an <code>input_image</code> content item holding a data URL. The
+<code>view_image</code> flag is STABLE and on by default.</p>
+<h3 id="request_user_input">request_user_input</h3>
+<p>This tool asks the user structured questions and waits for answers.
+Its schema in <code>request_user_input_spec.rs</code> takes
+<code>questions</code> (“Prefer 1 and do not exceed 3”), each with an
+<code>id</code>, a <code>header</code> of 12 characters or fewer, a
+<code>question</code>, and two or three <code>options</code> with a
+<code>label</code> and a <code>description</code>; the client adds a
+free-form “Other” choice. It is registered as
+<code>DirectModelOnly</code>, so code mode never sees it, and only a
+root thread may call it. By default it works only in Plan mode; in
+Default mode it also needs the
+<code>default_mode_request_user_input</code> flag. The handler calls
+<code>prompt_user</code> and returns the response as JSON text. The
+configuration key <code>[tools.experimental_request_user_input]</code>
+defaults to enabled.</p>
+<h3 id="web-search-hosted-tool-or-extension">Web search: hosted tool or
+extension</h3>
+<p>Codex has two web search paths. The hosted path adds a
+<code>ToolSpec::WebSearch</code> to the request, and the server runs the
+search; <code>create_web_search_tool</code> maps the
+<code>web_search</code> setting (<code>disabled</code>,
+<code>cached</code>, <code>indexed</code>, or <code>live</code>, with
+<code>cached</code> the default) to <code>external_web_access</code> and
+<code>indexed_web_access</code>. Codex never executes a hosted search.
+<code>codex-rs/core/src/web_search.rs</code> only formats the returned
+actions (<code>Search</code>, <code>OpenPage</code>,
+<code>FindInPage</code>) for display.</p>
+<p>The extension path is a client-executed tool, <code>web.run</code>,
+from <code>codex-rs/ext/web-search</code>.
+<code>hosted_model_tool_specs</code> emits no hosted tools for a model
+that uses Responses Lite, and omits hosted search when the
+<code>standalone_web_search</code> flag is on and <code>web.run</code>
+is registered. Because 13 bundled models use Responses Lite, they search
+only through the extension, when it is installed and the provider
+supports search. <a href="ch19-extension-api.html">Chapter 19</a> covers
+extensions, including this one and image generation.</p>
+<h3 id="file-search-is-not-a-model-tool">File search is not a model
+tool</h3>
+<p>The <code>file-search</code> crate matches paths fuzzily with
+<code>nucleo</code> over an <code>ignore</code> walk;
+<code>FileSearchOptions</code> defaults to 20 results, 2 threads, and
+<code>respect_gitignore</code> on. No tool handler calls it. Its
+consumers are the TUI’s file popup and mention picker, the app server’s
+<code>fuzzyFileSearch</code> method with its experimental session
+variants, and the rollout crate, which uses it as a fallback to find a
+thread’s file by ID.</p>
+<h3 id="mcp-resource-tools">MCP resource tools</h3>
+<p><code>list_mcp_resources</code>,
+<code>list_mcp_resource_templates</code>, and
+<code>read_mcp_resource</code> let the model browse resources that MCP
+servers publish. They are registered when at least one MCP server is
+configured, or whenever the tool mode is <code>CodeModeOnly</code>, and
+all three are parallel-safe. <a href="ch17-mcp.html">Chapter 17</a>
+covers MCP.</p>
+<h3 id="dynamic-tools">Dynamic tools</h3>
+<p>A dynamic tool is a function the client defines and serves. The app
+server accepts a <code>dynamicTools</code> list on
+<code>thread/start</code>, a field marked experimental. A test in
+<code>codex-rs/app-server/tests/suite/v2/dynamic_tools.rs</code> sends
+this entry, among others:</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;dynamicTools&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    <span class="fu">{</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;name&quot;</span><span class="fu">:</span> <span class="st">&quot;lookup_ticket&quot;</span><span class="fu">,</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;description&quot;</span><span class="fu">:</span> <span class="st">&quot;Look up a ticket&quot;</span><span class="fu">,</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;inputSchema&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>        <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;object&quot;</span><span class="fu">,</span></span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>        <span class="dt">&quot;properties&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;ticket_id&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;string&quot;</span> <span class="fu">}</span> <span class="fu">},</span></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>        <span class="dt">&quot;required&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;ticket_id&quot;</span><span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>        <span class="dt">&quot;additionalProperties&quot;</span><span class="fu">:</span> <span class="kw">false</span></span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>      <span class="fu">}</span></span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>    <span class="fu">}</span></span>
+<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>  <span class="ot">]</span></span>
+<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<p>Each spec becomes a <code>DynamicToolHandler</code>, as a
+<code>Function</code> or inside a <code>Namespace</code>;
+<code>defer_loading</code> makes it <code>Deferred</code>, discoverable
+through tool search. When the model calls one, the handler parks a
+<code>oneshot</code> sender in turn state, emits an in-progress
+<code>DynamicToolCall</code> item, and waits. The app server sends the
+client an <code>item/tool/call</code> request and submits the answer as
+<code>Op::DynamicToolResult</code>, which resolves the parked sender; an
+older <code>Op::DynamicToolResponse</code> carries plain content items.
+The handler is parallel-safe, runs to completion even when the turn is
+cancelled, and counts as a third-party tool.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong>
+<code>code_mode</code> and <code>code_mode_only</code>: UNDER
+DEVELOPMENT, off by default; turning on <code>code_mode_only</code> also
+turns on <code>code_mode</code>. These flags matter little for bundled
+models: 13 of 14 set <code>tool_mode</code> to
+<code>code_mode_only</code> in the catalog, which takes precedence.
+<code>code_mode_host</code>: STABLE, on by default.
+<code>view_image</code>: STABLE, on. <code>standalone_web_search</code>
+and <code>default_mode_request_user_input</code>: UNDER DEVELOPMENT,
+off. <code>update_plan</code>: off unless configured.
+<code>thread/start.dynamicTools</code>: experimental API field. Read in
+code, not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Warning “Code mode will fail closed”</td>
+<td>Host binary missing or <code>code_mode_host</code> off</td>
+<td><code>codex-rs/core/src/tools/code_mode/mod.rs</code>; install
+layout</td>
+</tr>
+<tr>
+<td><code>exec cannot invoke itself</code></td>
+<td>Script called <code>tools.exec</code></td>
+<td><code>submit_nested_tool</code></td>
+</tr>
+<tr>
+<td><code>tool ... expects a string input</code></td>
+<td>Script passed an object to a freeform tool such as
+<code>apply_patch</code></td>
+<td><code>build_freeform_tool_payload</code></td>
+</tr>
+<tr>
+<td>An MCP or extension tool is missing from the direct list</td>
+<td><code>CodeModeOnly</code> hides it; call it as
+<code>tools.&lt;name&gt;</code></td>
+<td><code>is_hidden_by_code_mode_only</code></td>
+</tr>
+<tr>
+<td>Model never shows a plan</td>
+<td><code>update_plan</code> is opt-in at this commit</td>
+<td><code>[tools.update_plan] enabled = true</code></td>
+</tr>
+<tr>
+<td><code>update_plan is a TODO/checklist tool and is not allowed in Plan mode</code></td>
+<td>Called in Plan mode</td>
+<td><code>plan.rs</code></td>
+</tr>
+<tr>
+<td><code>request_user_input</code> refused in Default mode</td>
+<td>Allowed only in Plan mode by default</td>
+<td><code>default_mode_request_user_input</code> flag</td>
+</tr>
+<tr>
+<td>No hosted <code>web_search</code> in the request</td>
+<td>Model uses Responses Lite, or standalone <code>web.run</code> is
+active</td>
+<td><code>hosted_model_tool_specs</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Tool mode selection and fallback</td>
+<td><code>codex:codex-rs/core/src/tools/mod.rs</code></td>
+<td><code>effective_tool_mode</code></td>
+</tr>
+<tr>
+<td><code>exec</code> freeform spec</td>
+<td><code>codex:codex-rs/core/src/tools/code_mode/execute_spec.rs</code></td>
+<td><code>create_code_mode_tool</code></td>
+</tr>
+<tr>
+<td>Nested call into the tool runtime</td>
+<td><code>codex:codex-rs/core/src/tools/code_mode/mod.rs</code></td>
+<td><code>submit_nested_tool</code></td>
+</tr>
+<tr>
+<td>Host process spawn</td>
+<td><code>codex:codex-rs/core/src/code_mode_host.rs</code></td>
+<td><code>HostConnection</code></td>
+</tr>
+<tr>
+<td>gRPC contract</td>
+<td><code>codex:codex-rs/code-mode-protocol/src/grpc/codex.code_mode.v1.proto</code></td>
+<td><code>SubscribeToToolCalls</code></td>
+</tr>
+<tr>
+<td>Utility tool registration</td>
+<td><code>codex:codex-rs/core/src/tools/spec_plan.rs</code></td>
+<td><code>add_core_utility_tools</code></td>
+</tr>
+<tr>
+<td>Hosted web search spec</td>
+<td><code>codex:codex-rs/core/src/tools/hosted_spec.rs</code></td>
+<td><code>create_web_search_tool</code></td>
+</tr>
+<tr>
+<td>Dynamic tool handler</td>
+<td><code>codex:codex-rs/core/src/tools/handlers/dynamic.rs</code></td>
+<td><code>DynamicToolHandler</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Which tools does the model see in code mode, and how do they
+differ?</strong><br />
+<code>exec</code>, a freeform tool that takes JavaScript, and
+<code>wait</code>, a function tool that resumes a yielded cell by
+<code>cell_id</code>.</p>
+<p><strong>Why do most bundled models run in code mode even though the
+<code>code_mode</code> flag is off?</strong><br />
+<code>requested_tool_mode</code> reads the catalog’s
+<code>tool_mode</code> first, and 13 of 14 bundled models set
+<code>code_mode_only</code>.</p>
+<p><strong>How does a script’s
+<code>await tools.exec_command(...)</code> reach the
+shell?</strong><br />
+The host streams a <code>ToolCall</code> to core, which dispatches it
+through the normal tool runtime with
+<code>ToolCallSource::CodeMode</code>, under the usual approvals and
+sandbox.</p>
+<p><strong>What happens in <code>CodeModeOnly</code> when
+<code>codex-code-mode-host</code> is missing?</strong><br />
+Nothing falls back to direct tools; code mode fails closed and the user
+sees a warning.</p>
+<p><strong>Is fuzzy file search a tool the model can
+call?</strong><br />
+No; the <code>file-search</code> crate serves the TUI, the app server’s
+<code>fuzzyFileSearch</code>, and rollout lookup.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch11-apply-patch.html">&larr; 11. Editing Files with apply_patch</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch13-approvals.html">13. Approvals and Permission Profiles &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

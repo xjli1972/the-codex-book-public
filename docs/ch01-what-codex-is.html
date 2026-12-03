@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1. What Codex Is | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch00-how-to-read.html">&larr; 0. How to Read This Book</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch02-architecture.html">2. The Architecture at a Glance &rarr;</a></nav>
+<main>
+<div class="partbanner"><p class="partname">Part I. The Agent and Its Shape</p><p>What Codex is, how its crates fit together, and what happens between a keystroke and a finished change.</p></div>
+<h1 id="what-codex-is">1. What Codex Is</h1>
+<div class="bigidea">
+<p>Codex is a coding agent: a program that lets a language model read
+your code, run commands, and edit files on your machine, inside limits
+you set. The open-source repository holds the whole local agent, written
+in Rust, and serves it to a terminal UI, a headless mode, editor and
+desktop clients, and SDKs through one runtime. This book reads that code
+at one commit and explains how it works.</p>
+</div>
+<p>A chat model answers questions. A coding agent does work. The
+difference is a loop: the model proposes an action, a program around the
+model carries it out, and the result goes back to the model, which
+decides what to do next. Codex is that program. Its own README describes
+Codex CLI as “a coding agent from OpenAI that runs locally on your
+computer.”</p>
+<p>This chapter sets the scene for the rest of the book. It explains
+what an agent loop needs beyond a model, where Codex runs, the three
+words this book uses for its parts (engine, harness, and runtime), how
+the code base grew to its present shape, and the Rust idioms you will
+meet when you open the source. <a href="ch02-architecture.html">Chapters
+2</a> and 3 then give the architecture and one turn end to end.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch01-anatomy.png"
+alt="Codex is one Rust workspace with five groups of parts: the engine (threads and sessions, the turn loop, the model client, context and compaction), the harness (tools and exec, apply_patch, approvals, OS sandboxes, execpolicy and network control), extension points (MCP servers, skills, plugins and hooks, extensions and agents), the runtime and surfaces (app server, terminal UI, exec and SDKs), and operations (rollouts and state, config and sign-in, telemetry, tests, and release)." />
+<figcaption aria-hidden="true">Codex is one Rust workspace with five
+groups of parts: the engine (threads and sessions, the turn loop, the
+model client, context and compaction), the harness (tools and exec,
+apply_patch, approvals, OS sandboxes, execpolicy and network control),
+extension points (MCP servers, skills, plugins and hooks, extensions and
+agents), the runtime and surfaces (app server, terminal UI, exec and
+SDKs), and operations (rollouts and state, config and sign-in,
+telemetry, tests, and release).</figcaption>
+</figure>
+<p>The tree is the book’s table of contents seen as a system. The engine
+on top is the part that talks to the model and keeps the conversation.
+The harness below it is everything that turns the model’s requests into
+actions you can trust: the tools, the file-edit format, the approval
+system, the operating-system sandboxes, and the rules for commands and
+network access. Extension points let you add tools, instructions, and
+behavior without changing the engine. The runtime and surfaces serve the
+agent to people and programs. Operations covers where the agent keeps
+its state and how the project configures, observes, tests, and ships
+itself. Each group is one or two Parts of this book.</p>
+<h2 id="what-an-agent-needs-beyond-a-model">What an agent needs beyond a
+model</h2>
+<p>A model on its own produces text. To act, it needs four things that
+are not in the model.</p>
+<p><strong>Tools.</strong> The model needs a vocabulary of actions with
+exact arguments: run this command, apply this patch, show me this image.
+Codex declares its tools as JSON schemas and free-form grammars that the
+model sees with every request (Chapter 9).</p>
+<p><strong>A loop.</strong> One model response is rarely enough. The
+agent must run the requested tools, feed the results back, and ask again
+until the model stops asking for tools. In Codex this loop is
+<code>run_turn</code>, and a single user request can drive many model
+requests (Chapter 5).</p>
+<p><strong>Memory within limits.</strong> The model sees only what fits
+in its context window. The agent decides what goes in: instructions,
+project notes from <code>AGENTS.md</code> files, the environment, and
+the conversation so far. When the conversation outgrows the window, the
+agent compacts it (Chapters 7 and 8).</p>
+<p><strong>Control.</strong> An agent that runs commands on your machine
+must not do whatever the model says. Codex confines commands with the
+operating system’s sandbox, asks for approval when an action needs more
+than the sandbox allows, and applies rules to commands and network
+access (Part IV).</p>
+<p>The industry has a word for the machinery around the model: the
+<em>harness</em>. It appears in the titles of two of OpenAI’s
+engineering posts from February 2026, “Unlocking the Codex harness: how
+we built the App Server” and “Harness engineering: leveraging Codex in
+an agent-first world.” This book uses the word in a narrower sense,
+defined below.</p>
+<h2 id="where-codex-runs">Where Codex runs</h2>
+<p>The same agent reaches you through several front ends, which this
+book calls <em>surfaces</em>. All of them are in the repository or
+connect to code that is.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Surface</th>
+<th>How you start it</th>
+<th>What it is for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Terminal UI</td>
+<td><code>codex</code></td>
+<td>Interactive work in a terminal</td>
+</tr>
+<tr>
+<td>Headless</td>
+<td><code>codex exec "task"</code></td>
+<td>Scripts and continuous integration (CI); JSON Lines output</td>
+</tr>
+<tr>
+<td>App server</td>
+<td><code>codex app-server</code></td>
+<td>A JSON-RPC server for editor, desktop, and SDK clients</td>
+</tr>
+<tr>
+<td>TypeScript SDK</td>
+<td><code>@openai/codex-sdk</code></td>
+<td>Embedding Codex in Node programs; wraps <code>codex exec</code></td>
+</tr>
+<tr>
+<td>Python SDK</td>
+<td><code>openai_codex</code></td>
+<td>Embedding Codex in Python; speaks to the app server</td>
+</tr>
+<tr>
+<td>Desktop app</td>
+<td><code>codex app</code></td>
+<td>Opens or installs the desktop app on macOS and Windows</td>
+</tr>
+<tr>
+<td>Codex Cloud client</td>
+<td><code>codex --cloud</code></td>
+<td>Works with hosted cloud threads</td>
+</tr>
+</tbody>
+</table>
+<p>You install the command-line program with the standalone installer
+script, npm (<code>npm install -g @openai/codex</code>), or Homebrew
+(<code>brew install --cask codex</code>), and you sign in with a ChatGPT
+account or an API key. Whatever the surface, the agent itself is the
+same native binary. <a href="ch02-architecture.html">Chapter 2</a> shows
+how the npm package is only a launcher for it.</p>
+<h2 id="engine-harness-runtime">Engine, harness, runtime</h2>
+<p>This book divides Codex into three layers, and the words have exact
+meanings from here on.</p>
+<p>The <strong>engine</strong> is the crate <code>codex-core</code> and
+its close relatives. It owns threads and sessions, runs the turn loop,
+builds model requests, manages the context window, and records
+everything to disk. It knows nothing about terminals or editors. Part II
+describes it.</p>
+<p>The <strong>harness</strong> is the set of crates the engine calls to
+act on the machine: the tool router and handlers, command execution,
+<code>apply_patch</code>, the approval logic, the sandboxes for macOS,
+Linux, and Windows, execpolicy, and the network proxy. Parts III and IV
+describe it. In this book the harness is the part that turns model
+output into safe actions, which is narrower than the industry’s use of
+the word.</p>
+<p>The <strong>runtime</strong> is the app server,
+<code>codex-app-server</code>, plus its transports and client library.
+It hosts threads for clients and speaks one JSON-RPC protocol to all of
+them, whether it runs inside the same process, as a shared local daemon,
+or on another host. Part VI describes it, together with the surfaces
+that use it.</p>
+<p>Two smaller groups complete the picture. Extension points (Part V)
+add tools and behavior: Model Context Protocol (MCP) servers, skills,
+plugins, hooks, extensions built on a typed API, and agents that spawn
+other agents. Operations (Part VII) covers persistence, configuration,
+sign-in, telemetry, testing, and release.</p>
+<h2 id="what-the-repository-holds">What the repository holds</h2>
+<p>Most of the code is the Rust workspace under <code>codex-rs/</code>,
+but the repository holds more than Rust, and some of the rest explains
+design decisions you will meet later. The table lists the top-level
+areas.</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Path</th>
+<th>Holds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>codex-rs/</code></td>
+<td>The Rust workspace: 175 crates, from the engine to the terminal
+UI</td>
+</tr>
+<tr>
+<td><code>codex-cli/</code></td>
+<td>The npm launcher that finds and starts the native binary</td>
+</tr>
+<tr>
+<td><code>sdk/</code></td>
+<td>The TypeScript SDK, the Python SDK, and a Python package that pins
+the binary</td>
+</tr>
+<tr>
+<td><code>codex-rs/vendor/bubblewrap/</code></td>
+<td>A vendored copy of bubblewrap, the Linux sandbox tool</td>
+</tr>
+<tr>
+<td><code>third_party/</code></td>
+<td>Build wiring for OpenSSL, SQLite, V8, voice, and other native
+dependencies</td>
+</tr>
+<tr>
+<td><code>MODULE.bazel</code>, <code>patches/</code></td>
+<td>The Bazel build and the patches it applies to third-party code</td>
+</tr>
+<tr>
+<td><code>.github/workflows/</code></td>
+<td>28 continuous integration and release workflows</td>
+</tr>
+<tr>
+<td><code>docs/</code></td>
+<td>Mostly one-line pointers to the online documentation, plus install,
+contributing, and Contributor License Agreement notes</td>
+</tr>
+</tbody>
+</table>
+<p>Two entries deserve a note now. The vendored bubblewrap source means
+the Linux sandbox does not depend on whatever version a distribution
+ships (Chapter 14). The V8 wiring exists because code mode runs
+model-written JavaScript in V8 (Chapter 12). The repository also builds
+with two systems, Cargo for everyday development and Bazel for hermetic
+and remote builds, which <a href="ch26-observe-test-ship.html">Chapter
+26</a> compares.</p>
+<div class="tryit">
+<p><strong>Try it.</strong> With Codex installed,
+<code>codex --help</code> lists the subcommands,
+<code>codex features list</code> lists the feature flags with their
+stages and effective state, and
+<code>codex exec --json "list the files in this directory"</code> runs
+one headless turn and prints its events as JSON Lines. Run the last one
+in a scratch repository, because the agent will act.</p>
+</div>
+<h2 id="how-the-code-base-got-here">How the code base got here</h2>
+<p>Codex is young and moves fast. The table gives dates from the
+repository’s own history, each found with <code>git log</code> at the
+pinned commit.</p>
+<table>
+<thead>
+<tr>
+<th>Date</th>
+<th>Event in the repository</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2025-04-16</td>
+<td>First commit</td>
+</tr>
+<tr>
+<td>2025-04-24</td>
+<td>Rust implementation imported as <code>codex-rs</code></td>
+</tr>
+<tr>
+<td>2025-05-07</td>
+<td>Rollout recording in the Rust CLI</td>
+</tr>
+<tr>
+<td>2025-06-04</td>
+<td>Sign in with ChatGPT (<code>codex-rs/login</code>)</td>
+</tr>
+<tr>
+<td>2025-08-08</td>
+<td>TypeScript implementation removed</td>
+</tr>
+<tr>
+<td>2025-09-10</td>
+<td>Unified exec (long-lived terminal sessions)</td>
+</tr>
+<tr>
+<td>2025-09-30</td>
+<td>App server split out as its own subcommand</td>
+</tr>
+<tr>
+<td>2026-01-06</td>
+<td>First multi-agent controller</td>
+</tr>
+<tr>
+<td>2026-01-28</td>
+<td>SQLite state database</td>
+</tr>
+<tr>
+<td>2026-03-07</td>
+<td>Guardian approval reviewer</td>
+</tr>
+<tr>
+<td>2026-03-20</td>
+<td>Code mode on the V8 JavaScript engine</td>
+</tr>
+<tr>
+<td>2026-05-11</td>
+<td>Typed extension API under <code>codex-rs/ext</code></td>
+</tr>
+<tr>
+<td>2026-09-05</td>
+<td><code>codex mcp-server</code> removed</td>
+</tr>
+</tbody>
+</table>
+<p>The first version was a TypeScript program. Eight days after the
+first commit, a Rust implementation arrived, and by August 2025 the
+TypeScript code was gone. The rest of the history is a steady move of
+features into clearer boundaries: a protocol server in September 2025,
+persistence in SQLite, approvals reviewed by a model, code execution as
+a tool mode, and an extension API that moved features out of the
+engine.</p>
+<p>The pace shows in the numbers. A count at the pinned commit finds
+14,582 commits: 2,601 dated 2025 and 11,981 dated 2026, from 762
+distinct author names. The busiest month was September 2026, with 1,617
+commits.</p>
+<p>That pace has a consequence for anyone who reads about Codex.
+OpenAI’s January 23, 2026 post, “Unrolling the Codex agent loop,”
+described a fully stateless request with base instructions in the
+<code>instructions</code> field, a tool named <code>shell</code>, and a
+dedicated compaction endpoint. At the pinned commit, base instructions
+travel as a <code>developer</code> message, the shell tool is
+<code>exec_command</code>, compaction happens through a
+<code>compaction_trigger</code> item in an ordinary model request, and
+the WebSocket transport sends incremental requests with a
+<code>previous_response_id</code>. None of that makes the post wrong for
+its date. It does mean that any description of Codex, this one included,
+is a description of one commit. That is why every chapter ends with a
+code map that a script re-checks.</p>
+<h2 id="why-rust-as-the-code-shows-it">Why Rust, as the code shows
+it</h2>
+<p>The repository does not record one rationale for the language choice,
+so this section describes what the code gets from Rust rather than why
+the maintainers chose it.</p>
+<p>A single static binary. Linux releases target musl, so one executable
+runs across distributions, and the npm package only has to pick the
+right one of six platform builds. A program that becomes its own sandbox
+helper needs to be self-contained, and <a
+href="ch02-architecture.html">Chapter 2</a> shows how Codex re-executes
+itself under helper names.</p>
+<p>Close work with the operating system. The sandboxes build bubblewrap
+namespaces and seccomp filters on Linux, <code>sandbox-exec</code>
+profiles on macOS, and restricted tokens and access control lists on
+Windows. These are system interfaces that Rust reaches directly, with
+<code>cfg(target_os = ...)</code> attributes choosing the code per
+platform at compile time.</p>
+<p>Concurrency with ownership. The engine runs every thread as an actor
+on the Tokio runtime, streams model output while tools run in parallel,
+and pauses tool calls for approvals without blocking threads. Rust’s
+ownership rules and <code>Send</code> and <code>Sync</code> bounds make
+data races in that design compile-time errors rather than production
+incidents. This last point is an inference from the design, not a claim
+the repository makes.</p>
+<h2 id="reading-the-code-idioms-you-will-meet">Reading the code: idioms
+you will meet</h2>
+<p>You do not need to be a Rust expert to follow this book, but six
+idioms carry design weight. The table says where each appears and why it
+matters.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Idiom</th>
+<th>Where you meet it</th>
+<th>Why it matters here</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>async fn</code> and Tokio tasks</td>
+<td>The submission loop, turn loop, tools</td>
+<td>Many things wait at once: the model stream, processes,
+approvals</td>
+</tr>
+<tr>
+<td>Channels (<code>async_channel</code>, <code>mpsc</code>,
+<code>oneshot</code>)</td>
+<td>Between clients, sessions, and tools</td>
+<td>Components talk by message, not by shared locks</td>
+</tr>
+<tr>
+<td>Enums with serde tags</td>
+<td><code>Op</code>, <code>EventMsg</code>, <code>ResponseItem</code>,
+protocol messages</td>
+<td>One type per message family, checked at compile time</td>
+</tr>
+<tr>
+<td>Traits as extension points</td>
+<td><code>SessionTask</code>, <code>ToolHandler</code>, extension
+contributors</td>
+<td>New tasks, tools, and extensions plug in without edits to
+callers</td>
+</tr>
+<tr>
+<td><code>Arc</code> and <code>CancellationToken</code></td>
+<td>Sessions, turns, tool calls</td>
+<td>Shared ownership and cooperative cancellation down a tree</td>
+</tr>
+<tr>
+<td><code>cfg</code> attributes</td>
+<td>Sandboxes, platform helpers</td>
+<td>One code base, three operating systems</td>
+</tr>
+</tbody>
+</table>
+<p>One more convention is worth knowing early. Codex gates much of its
+behavior behind feature flags declared in one file,
+<code>codex-rs/features/src/lib.rs</code>. Each flag has a stage and a
+default, so the code can carry unfinished work safely. The status box
+below counts them, and status boxes throughout the book quote the flags
+that matter for each chapter.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong>
+<code>codex-rs/features/src/lib.rs</code> declares 237 feature specs. By
+stage: 100 UNDER DEVELOPMENT, 75 STABLE, 52 REMOVED (kept only so old
+configuration still parses), 6 EXPERIMENTAL on macOS, Linux, and Windows
+(5 everywhere, plus <code>prevent_idle_sleep</code>, which is
+experimental only on those three), and 4 DEPRECATED. Of the 237, 81 are
+on by default. Experimental flags are the ones a user can turn on from
+the <code>/experimental</code> menu.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>codex</code> from npm says the native binary is missing</td>
+<td>The platform package for your target was not installed</td>
+<td>Reinstall with your package manager; the launcher prints the exact
+command</td>
+</tr>
+<tr>
+<td>A feature described online is not there</td>
+<td>The description predates or postdates the commit you run</td>
+<td>Run <code>codex features list</code> and compare with the flag’s
+stage</td>
+</tr>
+<tr>
+<td><code>codex exec</code> refuses to run in a directory</td>
+<td>The directory is not inside a Git repository and
+<code>--skip-git-repo-check</code> was not given</td>
+<td>Run inside a Git repository or pass the flag deliberately</td>
+</tr>
+<tr>
+<td>An experimental feature cannot be enabled from the menu</td>
+<td>The flag is UNDER DEVELOPMENT, not EXPERIMENTAL</td>
+<td>Look up its stage in <code>codex-rs/features/src/lib.rs</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Product description</td>
+<td><code>codex:README.md</code></td>
+<td><code>coding agent from OpenAI</code></td>
+</tr>
+<tr>
+<td>The engine crate</td>
+<td><code>codex:codex-rs/core/src/lib.rs</code></td>
+<td><code>codex-core</code></td>
+</tr>
+<tr>
+<td>The command-line entry</td>
+<td><code>codex:codex-rs/cli/src/main.rs</code></td>
+<td><code>enum Subcommand</code></td>
+</tr>
+<tr>
+<td>The npm launcher</td>
+<td><code>codex:codex-cli/bin/codex.js</code></td>
+<td><code>findCodexExecutable</code></td>
+</tr>
+<tr>
+<td>Feature stages</td>
+<td><code>codex:codex-rs/features/src/lib.rs</code></td>
+<td><code>pub enum Stage</code></td>
+</tr>
+<tr>
+<td>Experimental idle-sleep flag</td>
+<td><code>codex:codex-rs/features/src/lib.rs</code></td>
+<td><code>prevent_idle_sleep</code></td>
+</tr>
+<tr>
+<td>Headless trust check</td>
+<td><code>codex:codex-rs/exec/src/lib.rs</code></td>
+<td><code>--skip-git-repo-check</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>What does a coding agent add to a model?</strong><br />
+Tools, a loop that runs them and feeds back results, a managed context
+window, and control over what actions may run.</p>
+<p><strong>What does this book mean by the harness?</strong><br />
+The crates that turn model output into safe actions: tools, exec,
+<code>apply_patch</code>, approvals, sandboxes, execpolicy, and the
+network proxy.</p>
+<p><strong>When did the TypeScript implementation leave the
+repository?</strong><br />
+On August 8, 2025, after the Rust implementation arrived on April 24,
+2025.</p>
+<p><strong>Why does every chapter pin a commit?</strong><br />
+The code changes fast; even OpenAI’s January 2026 description of the
+agent loop no longer matches the code in four places.</p>
+<p><strong>How many feature flags are on by default at the pinned
+commit?</strong><br />
+81 of 237.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch00-how-to-read.html">&larr; 0. How to Read This Book</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch02-architecture.html">2. The Architecture at a Glance &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

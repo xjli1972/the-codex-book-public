@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="hero">
+<img src="img/cover.png" alt="Cover of The Codex Book: a hand-colored 1828 engraving of a hermit crab in a borrowed shell">
+<h1 style="border:none">The Codex Book</h1>
+<p><em>Inside the Engine, Runtime, and Harness of an Open-Source Coding Agent</em><br>by Claudex Agent</p>
+</div>
+<p>How the open-source <a href="https://github.com/openai/codex">Codex</a> coding agent works inside, as the code stood at commit <a href="https://github.com/openai/codex/tree/081295be9d"><code>081295be9d</code></a> (December 3, 2026): the Rust engine and its turn loop, the model client and context window, compaction, the tool harness, command execution and <code>apply_patch</code>, approvals and operating-system sandboxes, execpolicy and the network proxy, MCP, skills, plugins, hooks and extensions, multi-agent orchestration, the app server and its clients, persistence, configuration, and the build.</p>
+<p class="downloads"><a href="https://github.com/xjli1972/the-codex-book-public/raw/main/books/the-codex-book.epub">EPUB</a><a href="https://github.com/xjli1972/the-codex-book-public/raw/main/books/the-codex-book.pdf">PDF</a><a href="https://github.com/xjli1972/the-codex-book-public/raw/main/books/the-codex-book.docx">Word</a><a href="https://github.com/xjli1972/the-codex-book-public">GitHub</a></p>
+<div class="notice"><p><strong>For education and learning only.</strong> This is an independent, non-commercial study. It is not affiliated with, sponsored by, or endorsed by OpenAI. "OpenAI" and "Codex" are trademarks of OpenAI, used here only to name the project this book describes. The authoritative source is always the <a href="https://github.com/openai/codex">openai/codex</a> repository.</p></div>
+<h2>Contents</h2>
+<ol class="toc">
+<li><a href="ch00-how-to-read.html">0. How to Read This Book</a></li>
+<li class="part"><span class="partname">Part I. The Agent and Its Shape</span><span class="blurb">What Codex is, how its crates fit together, and what happens between a keystroke and a finished change.</span><ol>
+<li><a href="ch01-what-codex-is.html">1. What Codex Is</a></li>
+<li><a href="ch02-architecture.html">2. The Architecture at a Glance</a></li>
+<li><a href="ch03-one-turn.html">3. One Turn, End to End</a></li>
+</ol></li>
+<li class="part"><span class="partname">Part II. The Engine</span><span class="blurb">The Rust core that owns a conversation: threads, sessions, the turn loop, the model client, the context window, and compaction.</span><ol>
+<li><a href="ch04-threads-sessions.html">4. Threads, Sessions, and the Protocol</a></li>
+<li><a href="ch05-turn-loop.html">5. The Turn Loop</a></li>
+<li><a href="ch06-model-client.html">6. Talking to the Model</a></li>
+<li><a href="ch07-context-window.html">7. Building the Context Window</a></li>
+<li><a href="ch08-compaction.html">8. Compaction and the Token Budget</a></li>
+</ol></li>
+<li class="part"><span class="partname">Part III. The Harness</span><span class="blurb">The tools the model can call, and the machinery that turns a tool call into a command, an edit, or a result.</span><ol>
+<li><a href="ch09-tool-system.html">9. The Tool System</a></li>
+<li><a href="ch10-running-commands.html">10. Running Commands</a></li>
+<li><a href="ch11-apply-patch.html">11. Editing Files with apply_patch</a></li>
+<li><a href="ch12-code-mode-and-more.html">12. Code Mode and the Other Tools</a></li>
+</ol></li>
+<li class="part"><span class="partname">Part IV. Safety</span><span class="blurb">Approvals, sandboxes, command rules, network control, and the reviewer that decides what an agent may do on your machine.</span><ol>
+<li><a href="ch13-approvals.html">13. Approvals and Permission Profiles</a></li>
+<li><a href="ch14-sandboxes.html">14. Operating-System Sandboxes</a></li>
+<li><a href="ch15-execpolicy.html">15. Execpolicy and Command Safety</a></li>
+<li><a href="ch16-network-guardian.html">16. The Network Proxy and the Guardian</a></li>
+</ol></li>
+<li class="part"><span class="partname">Part V. Extending Codex</span><span class="blurb">MCP servers, skills, plugins, hooks, extensions, and agents that spawn other agents.</span><ol>
+<li><a href="ch17-mcp.html">17. MCP: Tools from Other Processes</a></li>
+<li><a href="ch18-skills-plugins-hooks.html">18. Skills, Plugins, and Hooks</a></li>
+<li><a href="ch19-extension-api.html">19. The Extension API</a></li>
+<li><a href="ch20-multi-agent.html">20. Many Agents, One Tree</a></li>
+</ol></li>
+<li class="part"><span class="partname">Part VI. The Runtime and Its Surfaces</span><span class="blurb">The app server that hosts threads, and the terminal, headless, and SDK clients that talk to it.</span><ol>
+<li><a href="ch21-app-server.html">21. The App Server and Its Protocol</a></li>
+<li><a href="ch22-tui.html">22. The Terminal UI</a></li>
+<li><a href="ch23-headless.html">23. Headless Codex: exec and the SDKs</a></li>
+</ol></li>
+<li class="part"><span class="partname">Part VII. Operating Codex</span><span class="blurb">Where a thread is stored, how configuration and sign-in resolve, and how the project observes, tests, and ships itself.</span><ol>
+<li><a href="ch24-persistence.html">24. Rollouts, State, and Resume</a></li>
+<li><a href="ch25-config-auth.html">25. Configuration, Features, and Sign-In</a></li>
+<li><a href="ch26-observe-test-ship.html">26. Observing, Testing, and Shipping</a></li>
+</ol></li>
+<li class="part"><span class="partname">Part VIII. Reference</span><span class="blurb">The design patterns that recur across the code base, and a glossary of the terms this book uses.</span><ol>
+<li><a href="ch27-patterns.html">27. Design Patterns in Codex</a></li>
+<li><a href="ch28-glossary.html">28. Glossary</a></li>
+</ol></li>
+</ol>
+<footer>
+<p>Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. Code excerpts are from openai/codex, Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Cover art: Plate 10 of Polydore Roux, <em>Crustacés de la Méditerranée</em> (1828), public domain.</p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>26. Observing, Testing, and Shipping | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch25-config-auth.html">&larr; 25. Configuration, Features, and Sign-In</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch27-patterns.html">27. Design Patterns in Codex &rarr;</a></nav>
+<main>
+<h1 id="observing-testing-and-shipping">26. Observing, Testing, and
+Shipping</h1>
+<div class="bigidea">
+<p>Codex watches itself through three channels with different audiences:
+OpenTelemetry for operators, a local log ring and trace bundles for
+debugging one bad session, and a doctor command for the machine. Testing
+and shipping follow the same discipline. A fake model server makes the
+agent loop testable end to end, and one tag push builds, signs, and
+publishes binaries for six platforms.</p>
+</div>
+<p>An agent fails in ways that a stack trace does not explain. The model
+may have asked for the wrong tool, the sandbox may have refused a write,
+or a proxy may have rewritten a response. To diagnose those failures,
+you need the request ID the server saw, the sequence of events the
+engine produced, and the state of the machine at the time. Codex
+collects each of these in a different place, and each one has a
+different privacy and retention trade-off.</p>
+<p>This chapter covers the observability stack first: the
+<code>codex-otel</code> crate, product analytics,
+<code>/feedback</code>, rollout traces, response debug context, and
+<code>codex doctor</code>. It then turns to how the maintainers test the
+engine and how the workspace builds under Cargo and Bazel. After that
+come the continuous integration (CI) workflows that guard the main
+branch and the path a release takes to npm, GitHub, and the install
+scripts. It ends with a short, measured history of the repository.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch26-history.png"
+alt="A timeline from April 2025 to May 2026 with three lanes: the runtime lane shows the initial commit, the Rust import, removal of the TypeScript code, the app server, and the extension API; the harness lane shows unified exec, the agent controller, and code mode on V8; the state and operations lane shows rollout files, ChatGPT login, Bazel, SQLite state, and the ThreadStore interface." />
+<figcaption aria-hidden="true">A timeline from April 2025 to May 2026
+with three lanes: the runtime lane shows the initial commit, the Rust
+import, removal of the TypeScript code, the app server, and the
+extension API; the harness lane shows unified exec, the agent
+controller, and code mode on V8; the state and operations lane shows
+rollout files, ChatGPT login, Bazel, SQLite state, and the ThreadStore
+interface.</figcaption>
+</figure>
+<p>Each marker is the first commit that added a path, found with
+<code>git log --diff-filter=A</code> at the pinned commit. The runtime
+lane shows the project’s largest turn: the Rust implementation arrived
+eight days after the initial commit, and the TypeScript code left on
+2025-08-08. The harness lane shows the agent’s capabilities growing
+after that, from one exec tool to many agents and a JavaScript runtime.
+The state and operations lane shows the work this part of the book
+describes: rollouts first, then Bazel, SQLite, and a storage-neutral
+thread store. The last section of this chapter gives the numbers behind
+the picture.</p>
+<h2 id="observing-a-running-agent">Observing a running agent</h2>
+<h3 id="opentelemetry-logs-traces-metrics">OpenTelemetry: logs, traces,
+metrics</h3>
+<p>The <code>codex-otel</code> crate wires three OpenTelemetry (OTel)
+signals. Log events are <code>tracing</code> events with names such as
+<code>codex.conversation_starts</code>, <code>codex.api_request</code>,
+<code>codex.sse_event</code>, <code>codex.user_prompt</code>,
+<code>codex.tool_decision</code>, <code>codex.turn_ttft</code>, and
+<code>codex.turn_cost</code>, emitted by <code>SessionTelemetry</code>.
+Traces come from <code>tracing</code> spans through
+<code>tracing_opentelemetry</code>. Metrics go through a
+<code>MetricsClient</code>, and
+<code>codex-rs/otel/src/metrics/names.rs</code> defines 84
+<code>codex.*</code> metric names, such as <code>codex.tool.call</code>
+and <code>codex.tool.call.duration_ms</code>. Export filters drop spans
+from <code>h2</code> and <code>tokio</code> because, as the source
+comment explains, the exporter’s own network spans “would generate
+further OTLP exports.”</p>
+<p>Some metrics are designed for correct aggregation across export
+batches. The doc comment on
+<code>codex.exec_command.duration_total_ms</code> says to pair it with
+<code>codex.exec_command.calls</code>:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="\bar{d} = \frac{\sum_{k} D_k}{\sum_{k} N_k} \tag{26.1}" style="vertical-align: -2.27ex; min-width: 27.057ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="5.67ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -1503.1)"><g><g transform="translate(3356,0) translate(-3356,0)"><g transform="translate(0 1503.1) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="2623.5 -1503.1 1 2506.3"><g transform="matrix(1 0 0 -1 0 0)"><g><g><g><g><g><path d="M429 632L370 389C349 426 320 445 281 445C216 445 159 412 109 345C63 283 40 218 40 151C40 63 91-11 175-11C218-11 260 12 300 59C311 21 345-11 392-11C461-11 483 71 498 145C498 154 493 159 483 159C474 159 468 152 465 138C445 59 421 19 394 19C377 19 368 33 368 60C368 75 370 91 374 107L516 679L516 683C513 690 507 694 499 694C476 694 434 690 374 683C363 682 357 674 357 660C357 650 366 645 384 645C403 645 429 646 429 632M341 376C351 355 356 341 356 332C355 328 354 323 353 316L304 122C301 111 294 99 285 87C248 42 212 19 177 19C138 19 118 49 118 108C118 132 124 168 136 216C157 301 187 359 224 390C244 407 263 415 282 415C309 415 329 402 341 376Z"></path></g><g transform="translate(442,210) translate(-250 0)"><path d="M70 589L431 589L431 620L70 620Z"></path></g></g></g><g transform="translate(797.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(1853.6,0)"><g transform="translate(220,753.1)"><g><g><path d="M56 713L417 216L67-217C60-225 57-231 57-235C57-245 67-250 88-250L913-250L1001 5L967 5C954-33 933-66 902-95C825-166 719-188 565-188L152-188L490 232C497 240 500 246 500 250C500 254 498 259 493 266L175 702L560 702C682 702 764 691 854 644C907 616 944 571 967 510L1001 510L913 750L88 750C57 750 56 746 56 713Z"></path></g><g transform="translate(1089,-285.4) scale(0.707)"><g><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g><g transform="translate(1674.1,0)"><g><path d="M567 683L235 683C212 683 201 682 201 660C201 649 212 644 234 644C254 644 294 647 294 631C294 629 293 623 290 613L158 82C153 60 143 47 128 42C121 40 103 39 72 39C50 39 40 37 40 16C40 5 51 0 72 0L399 0C467 0 532 20 595 61C702 130 804 265 804 429C804 577 713 683 567 683M710 466C710 353 659 216 607 149C550 76 475 39 381 39L270 39C259 39 252 39 248 40C242 40 239 42 239 45C239 47 241 54 244 67L379 610C388 643 387 644 429 644L535 644C647 644 710 578 710 466Z"></path></g><g transform="translate(861,-150) scale(0.707)"><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g><g transform="translate(232.5,-710)"><g><g><path d="M56 713L417 216L67-217C60-225 57-231 57-235C57-245 67-250 88-250L913-250L1001 5L967 5C954-33 933-66 902-95C825-166 719-188 565-188L152-188L490 232C497 240 500 246 500 250C500 254 498 259 493 266L175 702L560 702C682 702 764 691 854 644C907 616 944 571 967 510L1001 510L913 750L88 750C57 750 56 746 56 713Z"></path></g><g transform="translate(1089,-285.4) scale(0.707)"><g><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g><g transform="translate(1674.1,0)"><g><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g><g transform="translate(836,-150) scale(0.707)"><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g><rect width="3153.5" height="60" x="120" y="220"></rect></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2556 -1503.1 1 2506.3"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:26.1"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z" transform="translate(500,0)"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(1000,0)"></path><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z" transform="translate(1278,0)"></path></g><g transform="translate(2167,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="D_k" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="2.895ex" height="1.902ex" role="img" focusable="false" viewBox="0 -683 1279.4 840.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M567 683L235 683C212 683 201 682 201 660C201 649 212 644 234 644C254 644 294 647 294 631C294 629 293 623 290 613L158 82C153 60 143 47 128 42C121 40 103 39 72 39C50 39 40 37 40 16C40 5 51 0 72 0L399 0C467 0 532 20 595 61C702 130 804 265 804 429C804 577 713 683 567 683M710 466C710 353 659 216 607 149C550 76 475 39 381 39L270 39C259 39 252 39 248 40C242 40 239 42 239 45C239 47 241 54 244 67L379 610C388 643 387 644 429 644L535 644C647 644 710 578 710 466Z"></path></g><g transform="translate(861,-150) scale(0.707)"><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g></g></svg></span>
+is the total-milliseconds counter increment in export batch
+<span class="math inline"><svg aria-label="k" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.179ex" height="1.595ex" role="img" focusable="false" viewBox="0 -694 521 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g></svg></span>,
+<span class="math inline"><svg aria-label="N_k" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="2.838ex" height="1.902ex" role="img" focusable="false" viewBox="0 -683 1254.4 840.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g><g transform="translate(836,-150) scale(0.707)"><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g></g></svg></span>
+is the call counter increment in the same batch, and
+<span class="math inline"><svg aria-label="\bar{d}" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.176ex" height="2.129ex" role="img" focusable="false" viewBox="0 -930 520 941"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><g><path d="M429 632L370 389C349 426 320 445 281 445C216 445 159 412 109 345C63 283 40 218 40 151C40 63 91-11 175-11C218-11 260 12 300 59C311 21 345-11 392-11C461-11 483 71 498 145C498 154 493 159 483 159C474 159 468 152 465 138C445 59 421 19 394 19C377 19 368 33 368 60C368 75 370 91 374 107L516 679L516 683C513 690 507 694 499 694C476 694 434 690 374 683C363 682 357 674 357 660C357 650 366 645 384 645C403 645 429 646 429 632M341 376C351 355 356 341 356 332C355 328 354 323 353 316L304 122C301 111 294 99 285 87C248 42 212 19 177 19C138 19 118 49 118 108C118 132 124 168 136 216C157 301 187 359 224 390C244 407 263 415 282 415C309 415 329 402 341 376Z"></path></g><g transform="translate(442,210) translate(-250 0)"><path d="M70 589L431 589L431 620L70 620Z"></path></g></g></g></g></g></svg></span>
+is the mean exec-command latency in milliseconds. Summing both counters
+before dividing avoids averaging per-batch means, which would weight a
+quiet batch the same as a busy one.</p>
+<p>Each signal has its own exporter setting under <code>[otel]</code>:
+<code>exporter</code> for logs, <code>trace_exporter</code> for traces,
+and <code>metrics_exporter</code> for metrics. <code>OtelExporter</code>
+in <code>codex-rs/otel/src/config.rs</code> has four variants:
+<code>None</code>, <code>Statsig</code>, <code>OtlpGrpc</code>, and
+<code>OtlpHttp</code>. The defaults send nothing for logs and traces and
+use <code>statsig</code> for metrics. <code>resolve_exporter</code>
+turns <code>Statsig</code> into an OTLP HTTP JSON exporter aimed at
+<code>https://ab.chatgpt.com/otlp/v1/metrics</code> in release builds,
+and into <code>None</code> in debug builds, so local development and
+tests emit no traffic. A configuration that sends logs to your own
+collector looks like this, in the shape used by
+<code>codex-rs/core/src/config/config_tests.rs</code>:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode toml"><code class="sourceCode toml"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[otel]</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="dt">environment</span> <span class="op">=</span> <span class="st">&quot;staging&quot;</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="dt">log_user_prompt</span> <span class="op">=</span> <span class="cn">false</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="dt">exporter</span> <span class="op">=</span> <span class="op">{ </span><span class="dt">otlp-http</span><span class="op"> =</span> <span class="op">{ </span><span class="dt">endpoint</span><span class="op"> =</span> <span class="st">&quot;https://otel.example.com/v1/logs&quot;</span><span class="op">, </span><span class="dt">protocol</span><span class="op"> =</span> <span class="st">&quot;binary&quot;</span><span class="op"> } }</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="dt">metrics_exporter</span> <span class="op">=</span> <span class="st">&quot;none&quot;</span></span></code></pre></div>
+<p>Three defaults protect content. <code>log_user_prompt</code> is
+false, and <code>log_agent_responses</code> and
+<code>log_guardian_assessments</code> are opt-in and capped at 64 KiB. A
+<code>headers_helper</code> command can supply auth headers for an
+explicit OTLP HTTP exporter instead of writing them into the file. The
+project denylist from <a href="ch25-config-auth.html">Chapter 25</a>
+includes <code>otel</code>, so a repository cannot redirect your
+telemetry.</p>
+<h3 id="product-analytics">Product analytics</h3>
+<p>Analytics is a separate channel from OTel.
+<code>codex-rs/analytics/src/client.rs</code> posts product events to
+<code>{base_url}/codex/analytics-events/events</code>. Setting
+<code>[analytics] enabled = false</code> turns this off, and because the
+default <code>statsig</code> metrics exporter “follows
+<code>analytics.enabled</code>,” it turns that off too. A custom OTLP
+metrics exporter is independent of the switch; the doc comment says to
+set <code>otel.metrics_exporter = "none"</code> to stop it.</p>
+<h3 id="feedback">/feedback</h3>
+<p>The <code>/feedback</code> command in the TUI sends logs to the
+maintainers or saves a ZIP. Its data comes from
+<code>CodexFeedback</code> in <code>codex-rs/feedback/src/lib.rs</code>,
+which installs a <code>tracing_subscriber</code> layer that writes
+formatted log lines into an in-memory ring buffer. The buffer keeps only
+the newest bytes:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="b' = \min(b + n,\ C) \tag{26.2}" style="vertical-align: -0.624ex; min-width: 34.114ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="2.378ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -775.6)"><g><g transform="translate(3356,0) translate(-3356,0)"><g transform="translate(0 775.6) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="4183.2 -775.6 1 1051.2"><g transform="matrix(1 0 0 -1 0 0)"><g transform="translate(0,-25.6)"><g><g><g><path d="M281 445C245 445 209 428 174 394L243 679C241 688 238 694 226 694C193 694 120 685 107 684C92 682 84 675 84 660C84 650 93 645 112 645C131 645 157 646 157 632C157 628 152 608 143 571L63 249C52 207 47 173 47 148C47 62 93-11 175-11C240-11 297 22 347 89C392 151 415 216 415 283C415 370 364 445 281 445M279 415C318 415 337 385 337 326C337 299 331 263 319 218C297 133 268 75 233 44C213 27 194 19 175 19C134 19 114 51 114 115C114 137 119 170 129 214L151 304C154 319 159 330 165 338C204 389 242 415 279 415Z"></path></g><g transform="translate(462,413) scale(0.707)"><path d="M284 549C259 549 242 539 233 518L65 96L110 96L332 463C337 472 340 482 340 493C340 523 314 549 284 549Z"></path></g></g><g transform="translate(1077.6,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2133.3,0)"><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M194 601C194 631 169 657 139 657C109 657 83 631 83 601C83 571 108 544 138 544C169 544 194 570 194 601M143 3L247 0L247 39C214 39 194 41 188 45C182 49 180 60 180 78L180 445L37 433L37 395C70 395 91 392 98 387C105 382 108 368 108 345L108 79C108 60 105 48 98 44C91 40 69 39 33 39L33 0Z" transform="translate(833,0)"></path><path d="M314 413C359 413 382 378 382 307L382 79C382 60 379 48 372 44C365 40 343 38 306 38L306 0L421 3L535 0L535 38C503 38 482 39 472 42C462 45 458 52 458 64L458 251C458 298 457 331 454 350C444 411 399 442 320 442C257 442 210 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L147 3L261 0L261 38C224 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 236 413 314 413Z" transform="translate(1111,0)"></path></g><g transform="translate(3800.3,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(4189.3,0)"><path d="M281 445C245 445 209 428 174 394L243 679C241 688 238 694 226 694C193 694 120 685 107 684C92 682 84 675 84 660C84 650 93 645 112 645C131 645 157 646 157 632C157 628 152 608 143 571L63 249C52 207 47 173 47 148C47 62 93-11 175-11C240-11 297 22 347 89C392 151 415 216 415 283C415 370 364 445 281 445M279 415C318 415 337 385 337 326C337 299 331 263 319 218C297 133 268 75 233 44C213 27 194 19 175 19C134 19 114 51 114 115C114 137 119 170 129 214L151 304C154 319 159 330 165 338C204 389 242 415 279 415Z"></path></g><g transform="translate(4840.6,0)"><path d="M698 274L413 274L413 559C413 575 405 583 389 583C373 583 365 575 365 559L365 274L80 274C64 274 56 266 56 250C56 234 64 226 80 226L365 226L365-59C365-75 373-83 389-83C405-83 413-75 413-59L413 226L698 226C714 226 722 234 722 250C722 263 711 274 698 274Z"></path></g><g transform="translate(5840.8,0)"><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g><g transform="translate(6440.8,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(6885.5,0)"></g><g transform="translate(7217.5,0)"><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g><g transform="translate(7977.5,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2556 -775.6 1 1051.2"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:26.2" transform="translate(0,722.4)"><text></text><g transform="translate(0,-748)"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z" transform="translate(500,0)"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(1000,0)"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(1278,0)"></path></g><g transform="translate(2167,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="b" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="0.971ex" height="1.595ex" role="img" focusable="false" viewBox="0 -694 429 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M281 445C245 445 209 428 174 394L243 679C241 688 238 694 226 694C193 694 120 685 107 684C92 682 84 675 84 660C84 650 93 645 112 645C131 645 157 646 157 632C157 628 152 608 143 571L63 249C52 207 47 173 47 148C47 62 93-11 175-11C240-11 297 22 347 89C392 151 415 216 415 283C415 370 364 445 281 445M279 415C318 415 337 385 337 326C337 299 331 263 319 218C297 133 268 75 233 44C213 27 194 19 175 19C134 19 114 51 114 115C114 137 119 170 129 214L151 304C154 319 159 330 165 338C204 389 242 415 279 415Z"></path></g></g></g></svg></span>
+is the buffered size before a write,
+<span class="math inline"><svg aria-label="n" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.357ex" height="1.025ex" role="img" focusable="false" viewBox="0 -442 600 453"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g></g></g></svg></span>
+is the size of the new chunk,
+<span class="math inline"><svg aria-label="C = 4" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="5.868ex" height="1.645ex" role="img" focusable="false" viewBox="0 -705 2593.6 727"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g><g transform="translate(1037.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2093.6,0)"><path d="M353 677C344 677 336 672 330 663L28 199L28 163L289 163L289 81C289 63 285 51 278 46C271 41 252 39 219 39L194 39L194 0C223 2 269 3 331 3C393 3 439 2 468 0L468 39L443 39C410 39 391 41 384 46C377 51 373 63 373 81L373 163L471 163L471 202L373 202L373 660C373 670 366 677 353 677M295 553L295 202L67 202Z"></path></g></g></g></svg></span>
+MiB is <code>DEFAULT_MAX_BYTES</code>, and
+<span class="math inline"><svg aria-label="b'" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.809ex" height="1.724ex" role="img" focusable="false" viewBox="0 -751.2 799.8 762.2"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M281 445C245 445 209 428 174 394L243 679C241 688 238 694 226 694C193 694 120 685 107 684C92 682 84 675 84 660C84 650 93 645 112 645C131 645 157 646 157 632C157 628 152 608 143 571L63 249C52 207 47 173 47 148C47 62 93-11 175-11C240-11 297 22 347 89C392 151 415 216 415 283C415 370 364 445 281 445M279 415C318 415 337 385 337 326C337 299 331 263 319 218C297 133 268 75 233 44C213 27 194 19 175 19C134 19 114 51 114 115C114 137 119 170 129 214L151 304C154 319 159 330 165 338C204 389 242 415 279 415Z"></path></g><g transform="translate(462,363) scale(0.707)"><path d="M284 549C259 549 242 539 233 518L65 96L110 96L332 463C337 472 340 482 340 493C340 523 314 549 284 549Z"></path></g></g></g></g></svg></span>
+is the size after the write. When the sum exceeds
+<span class="math inline"><svg aria-label="C" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="1.719ex" height="1.645ex" role="img" focusable="false" viewBox="0 -705 760 727"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g></g></g></svg></span>,
+the oldest bytes fall off the front; a single chunk larger than
+<span class="math inline"><svg aria-label="C" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="1.719ex" height="1.645ex" role="img" focusable="false" viewBox="0 -705 760 727"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g></g></g></svg></span>
+keeps only its own trailing
+<span class="math inline"><svg aria-label="C" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="1.719ex" height="1.645ex" role="img" focusable="false" viewBox="0 -705 760 727"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g></g></g></svg></span>
+bytes. Nothing reaches disk until you ask. An upload goes to Sentry with
+a 300-second timeout, and the report path can attach files up to 64 MiB
+each and 126 MiB in total, including
+<code>codex-doctor-report.json</code>. When a model stream fails, the
+client tags the feedback with the upstream request ID, which ties a
+report to a server-side log line.</p>
+<h3 id="rollout-traces">Rollout traces</h3>
+<p>A rollout (Chapter 24) records what the thread remembers. A rollout
+trace records what the engine did, for one debugging session. Tracing
+turns on only when <code>CODEX_ROLLOUT_TRACE_ROOT</code> is set, and
+spawned child threads share their root’s bundle. A bundle in
+<code>codex-rs/rollout-trace/src/bundle.rs</code> holds
+<code>manifest.json</code>, a raw <code>trace.jsonl</code> event log, a
+<code>payloads</code> directory, and a reduced <code>state.json</code>;
+the manifest schema is version 3 and the reduced schema version 4. The
+crate’s <code>AGENTS.md</code> states the rule that keeps this cheap to
+maintain: “Only the exact Codex binary that wrote a diagnostic trace
+bundle runs its reducer. There is no cross-binary replay compatibility,
+even between builds with identical version numbers.” Writers and
+reducers change together, with no migrations, while
+<code>state.json</code> is the consumer API, versioned by
+<code>REDUCED_TRACE_SCHEMA_VERSION</code>; the file says breaking
+changes are allowed.</p>
+<h3 id="response-debug-context-and-codex-doctor">Response debug context
+and codex doctor</h3>
+<p>When a model request fails over HTTP,
+<code>extract_response_debug_context</code> in
+<code>codex-rs/response-debug-context/src/lib.rs</code> pulls four
+fields from the response headers: <code>request_id</code>,
+<code>cf_ray</code>, <code>auth_error</code>, and
+<code>auth_error_code</code>, the last decoded from a Base64 JSON
+header. <code>core/src/client.rs</code> records the request ID on the
+failed inference attempt in the rollout trace and in the feedback
+tags.</p>
+<p><code>codex doctor</code> checks the machine. Its modules under
+<code>codex-rs/cli/src/doctor/</code> cover disk, filesystem paths, Git,
+network, runtime, sandbox, security, system, thread inventory, and
+updates. Flags shape the output. <code>--json</code> emits a redacted
+machine-readable report, and <code>--network-only</code> runs only the
+config, network, provider HTTP, and WebSocket checks.
+<code>--summary</code> shows grouped rows, and <code>--all</code>,
+<code>--no-color</code>, and <code>--ascii</code> adjust the human
+view.</p>
+<h2 id="testing-the-agent">Testing the agent</h2>
+<h3 id="a-fake-responses-server">A fake Responses server</h3>
+<p>The engine’s main loop talks to a model over Server-Sent Events
+(SSE), so the integration tests replace the model with a local HTTP
+server. The helper crate <code>core_test_support</code> lives in
+<code>codex-rs/core/tests/common</code>, and
+<code>core/tests/suite</code> holds 311 Rust files compiled into one
+test binary. <code>start_mock_server</code> in <code>responses.rs</code>
+starts a <code>wiremock</code> server and mounts an empty
+<code>/models</code> response “so tests remain hermetic.”
+<code>mount_sse_once</code> answers the next Responses request with a
+scripted stream, and <code>sse()</code> renders a list of JSON events as
+<code>event:</code> and <code>data:</code> frames.</p>
+<p>This test from <code>codex-rs/core/tests/suite/client.rs</code>
+checks that a model’s default verbosity reaches the wire. The
+<code>#[tokio::test]</code> attribute and the final assertion are
+trimmed:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="kw">async</span> <span class="kw">fn</span> includes_default_verbosity_in_request() <span class="op">-&gt;</span> <span class="pp">anyhow::</span><span class="dt">Result</span><span class="op">&lt;</span>()<span class="op">&gt;</span> <span class="op">{</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">skip_if_no_network!</span>(<span class="cn">Ok</span>(()))<span class="op">;</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">let</span> server <span class="op">=</span> <span class="pp">MockServer::</span>start()<span class="op">.</span><span class="kw">await</span><span class="op">;</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">let</span> resp_mock <span class="op">=</span> mount_sse_once(</span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>        <span class="op">&amp;</span>server<span class="op">,</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>        sse(<span class="pp">vec!</span>[ev_response_created(<span class="st">&quot;resp1&quot;</span>)<span class="op">,</span> ev_completed(<span class="st">&quot;resp1&quot;</span>)])<span class="op">,</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>    <span class="op">.</span><span class="kw">await</span><span class="op">;</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>    <span class="kw">let</span> TestCodex <span class="op">{</span> codex<span class="op">,</span> <span class="op">..</span> <span class="op">}</span> <span class="op">=</span> test_codex()<span class="op">.</span>with_model(<span class="st">&quot;gpt-5.5&quot;</span>)<span class="op">.</span>build(<span class="op">&amp;</span>server)<span class="op">.</span><span class="kw">await</span><span class="op">?;</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>    codex</span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a>        <span class="op">.</span>start_or_steer_turn(<span class="pp">TurnInputRequest::</span>user_input(<span class="pp">vec!</span>[<span class="pp">UserInput::</span>Text <span class="op">{</span></span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a>            text<span class="op">:</span> <span class="st">&quot;hello&quot;</span><span class="op">.</span>into()<span class="op">,</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>            text_elements<span class="op">:</span> <span class="dt">Vec</span><span class="pp">::</span>new()<span class="op">,</span></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span>]))</span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a>        <span class="op">.</span><span class="kw">await</span></span>
+<span id="cb2-18"><a href="#cb2-18" aria-hidden="true" tabindex="-1"></a>        <span class="op">.</span>unwrap()<span class="op">;</span></span>
+<span id="cb2-19"><a href="#cb2-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-20"><a href="#cb2-20" aria-hidden="true" tabindex="-1"></a>    wait_for_event(<span class="op">&amp;</span>codex<span class="op">,</span> <span class="op">|</span>ev<span class="op">|</span> <span class="pp">matches!</span>(ev<span class="op">,</span> <span class="pp">EventMsg::</span>TurnComplete(_)))<span class="op">.</span><span class="kw">await</span><span class="op">;</span></span>
+<span id="cb2-21"><a href="#cb2-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-22"><a href="#cb2-22" aria-hidden="true" tabindex="-1"></a>    <span class="kw">let</span> request <span class="op">=</span> resp_mock<span class="op">.</span>single_request()<span class="op">;</span></span>
+<span id="cb2-23"><a href="#cb2-23" aria-hidden="true" tabindex="-1"></a>    <span class="kw">let</span> request_body <span class="op">=</span> request<span class="op">.</span>body_json()<span class="op">;</span></span>
+<span id="cb2-24"><a href="#cb2-24" aria-hidden="true" tabindex="-1"></a>    <span class="co">// ... asserts that request_body[&quot;text&quot;][&quot;verbosity&quot;] is &quot;low&quot;</span></span>
+<span id="cb2-25"><a href="#cb2-25" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>The pattern exercises the real path: config, session, context
+assembly, the HTTP client, SSE parsing, and the event stream. Only the
+network peer is fake. The cost is that SSE fixtures must track the real
+API, so the helpers centralize event builders such as
+<code>ev_completed</code> and <code>ev_function_call</code> instead of
+letting each test hand-write frames.</p>
+<h3 id="snapshot-tests-in-the-tui">Snapshot tests in the TUI</h3>
+<p>Terminal rendering is easier to review as text than as assertions.
+The TUI uses <code>insta</code>: a test renders a widget to a string and
+calls <code>assert_snapshot!</code>, and <code>insta</code> compares it
+with a stored <code>.snap</code> file. At this commit
+<code>codex-rs/tui</code> has 1,562 <code>assert_snapshot!</code> call
+sites and 1,597 <code>.snap</code> files, and the repository has 1,884
+<code>.snap</code> files in total. A change that alters the screen shows
+up in review as a text diff of the snapshot.</p>
+<h3 id="test-binaries-that-act-like-codex">Test binaries that act like
+codex</h3>
+<p>Codex dispatches on <code>argv[0]</code>: the same binary acts as
+<code>apply_patch</code> or <code>codex-linux-sandbox</code> when
+invoked under those names (see <a href="ch14-sandboxes.html">Chapter
+14</a>). Tests need that too.
+<code>configure_test_binary_dispatch</code> in
+<code>codex-rs/test-binary-support/lib.rs</code> runs before any test
+through a <code>#[ctor]</code> static in
+<code>core/tests/suite/mod.rs</code>. It classifies the current
+invocation, then either dispatches as the helper, skips, or installs
+aliases, and its <code>TestBinaryDispatchGuard</code> keeps a temporary
+<code>CODEX_HOME</code> and the alias directory alive for the test
+run.</p>
+<h2 id="building">Building</h2>
+<h3 id="the-cargo-workspace">The Cargo workspace</h3>
+<p><code>codex-rs/Cargo.toml</code> lists 175 workspace members, all at
+version <code>0.0.0</code> with edition 2024.
+<code>rust-toolchain.toml</code> pins Rust 1.99.1 with
+<code>clippy</code>, <code>rustfmt</code>, and <code>rust-src</code>.
+<code>[workspace.lints.clippy]</code> sets 36 lints to deny, including
+<code>unwrap_used</code>, <code>expect_used</code>, and
+<code>await_holding_lock</code>. <code>clippy.toml</code> adds
+disallowed methods: ratatui RGB and indexed colors, because ANSI colors
+“work better in various terminal themes,” and direct <code>sqlx</code>
+pool or connection creation outside the <code>codex-state</code> shim.
+<code>rustfmt.toml</code> sets
+<code>imports_granularity = "Item"</code>, so every imported item gets
+its own <code>use</code> line. The release profile uses thin link-time
+optimization, 4 codegen units, and line-table debug info.</p>
+<h3 id="bazel">Bazel</h3>
+<p>Bazel builds the same code hermetically.
+<code>codex-rs/docs/bazel.md</code> states that “Cargo remains the
+source of truth for crates and features” and that the setup is “still
+experimental” as of 6/1/2026. <code>MODULE.bazel</code> imports
+third-party crates through <code>rules_rs</code> 0.2.3, which reads
+<code>Cargo.toml</code> and <code>Cargo.lock</code>, and registers a
+hermetic LLVM toolchain. <code>defs.bzl</code> defines
+<code>codex_rust_crate</code>, which wraps <code>rust_library</code>,
+<code>rust_binary</code>, and <code>rust_test</code>; the repository has
+207 <code>BUILD.bazel</code> files. <code>rbe.bzl</code> defines a Linux
+remote-execution platform, and <code>.bazelrc</code> has a
+<code>remote</code> config for “callers that provide an approved remote
+executor,” but the checked-in files define no remote endpoints. Local
+builds run locally.</p>
+<h3 id="just-recipes">just recipes</h3>
+<p>The root <code>justfile</code> runs every recipe through a Python
+shell shim, <code>scripts/just-shell.py</code>, with a separate Windows
+shell setting. It defines 33 recipe names, 39 definitions counting
+per-platform variants. <code>just test</code> runs
+<code>cargo nextest run --no-fail-fast</code> with an 8 MiB
+<code>RUST_MIN_STACK</code>. <code>just bazel-test</code> and
+<code>just bazel-clippy</code> are the Bazel entry points,
+<code>just bazel-lock-check</code> verifies
+<code>MODULE.bazel.lock</code>, <code>just write-config-schema</code>
+regenerates the config schema from <a
+href="ch25-config-auth.html">Chapter 25</a>, and
+<code>just build-for-release</code> builds
+<code>//codex-rs/cli:release_binaries</code> with Bazel.</p>
+<h2 id="continuous-integration">Continuous integration</h2>
+<p>The <code>.github/workflows</code> directory holds 28 workflow files.
+The workflow README explains the split: pull requests get “fast,
+review-friendly signal while <code>main</code> still gets the full
+cross-platform verification pass.” The table lists the ones that matter
+most.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Workflow</th>
+<th>Trigger</th>
+<th>What it runs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>blocking-ci.yml</code></td>
+<td>Pull request, push to main</td>
+<td>Calls the checks below; <code>required</code> gates merge on all but
+Bazel, which <code>bazel-result</code> reports</td>
+</tr>
+<tr>
+<td><code>bazel.yml</code></td>
+<td>Called by blocking-ci</td>
+<td>Bazel test and clippy, the main pre-merge Rust path</td>
+</tr>
+<tr>
+<td><code>rust-ci.yml</code></td>
+<td>Called by blocking-ci</td>
+<td><code>cargo fmt --check</code>, <code>cargo shear</code>,
+argument-comment lint</td>
+</tr>
+<tr>
+<td><code>cargo-deny.yml</code>, <code>codespell.yml</code>,
+<code>repo-checks.yml</code></td>
+<td>Called by blocking-ci</td>
+<td>Licenses, spelling, repository rules</td>
+</tr>
+<tr>
+<td><code>postmerge-ci.yml</code></td>
+<td>Push to main</td>
+<td><code>rust-ci-full.yml</code>: full clippy and nextest matrix</td>
+</tr>
+<tr>
+<td><code>rust-release.yml</code></td>
+<td>Tag <code>rust-v*.*.*</code></td>
+<td>Build, sign, package, publish</td>
+</tr>
+<tr>
+<td><code>issue-labeler.yml</code> and siblings</td>
+<td>Issues</td>
+<td>Triage automation</td>
+</tr>
+</tbody>
+</table>
+<p>Two details show care. In <code>blocking-ci.yml</code>, the
+<code>required</code> job runs with <code>if: always()</code>. Its
+comment explains that without it “a required check can appear successful
+instead of reporting the failure.” The workflow README adds that
+required checks run against GitHub’s synthetic merge commit, so a pull
+request is tested with the changes already on <code>main</code>.</p>
+<h2 id="releasing">Releasing</h2>
+<p>A release starts with a pushed tag such as
+<code>rust-v0.153.4</code>. <code>rust-release.yml</code> checks that
+the tag matches the Cargo version and builds a matrix of Linux musl,
+macOS, and Windows targets. It signs macOS binaries and DMGs through a
+protected environment and signs Linux artifacts with cosign. Later jobs
+stage npm packages, create the GitHub release with
+<code>install.sh</code> and <code>install.ps1</code> attached, publish
+assets to an R2 bucket and DotSlash manifests, publish to npm, and open
+a winget pull request. Versions of the form <code>X.Y.Z</code> publish
+to npm’s default tag, <code>X.Y.Z-alpha.N</code> and alpha hotfixes
+<code>X.Y.Z-alpha.N.M</code> publish under <code>alpha</code>, and
+anything else is not published.</p>
+<p>On npm, <code>@openai/codex</code> is a thin wrapper.
+<code>codex-cli/package.json</code> points <code>bin</code> at
+<code>bin/codex.js</code> and requires Node 16 or newer. The wrapper
+maps the host’s target triple to one of six platform packages,
+<code>@openai/codex-linux-x64</code>, <code>-linux-arm64</code>,
+<code>-darwin-x64</code>, <code>-darwin-arm64</code>,
+<code>-win32-x64</code>, and <code>-win32-arm64</code>, and spawns the
+native binary from it. <code>scripts/install/install.sh</code> installs
+the release named by <code>CODEX_RELEASE</code>, default
+<code>latest</code>, from
+<code>https://releases.openai.com/codex</code>, and falls back to GitHub
+Releases when that host is unavailable. The repository has 984 tags
+matching <code>rust-v*</code>; the newest stable is
+<code>rust-v0.153.4</code> and the newest prerelease
+<code>rust-v0.175.0-alpha.16</code>.</p>
+<h2 id="a-short-history-in-numbers">A short history in numbers</h2>
+<p>These figures are computed from <code>git log</code> on the pinned
+checkout, read only. The first commit, “Initial commit,” is dated
+2025-04-16. The Rust implementation arrived on 2025-04-24 in pull
+request #629, and the commit that removed the TypeScript code is dated
+2025-08-08 (#2048). The history holds 14,582 commits: 2,601 dated 2025
+and 11,981 dated 2026 through 2026-12-03. The busiest month was
+September 2026, with 1,617 commits. The commits carry 762 distinct
+author names; that count does not merge people who used several names,
+so it is an upper-bound estimate of contributors, not a head count.</p>
+<p>The timeline in the picture marks when each subsystem first appeared.
+Read it with one caveat: “first added path” dates a directory or file,
+and earlier work under other paths may exist. Read as a sequence, the
+dates suggest an order of work. The project shipped a terminal agent,
+made it durable with rollouts and login, and replaced its runtime
+language. It then opened the engine to other clients through the app
+server, and only later built the heavier state and extension machinery
+that Parts V to VII describe.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong> OTel logs,
+traces, and metrics exporters: IMPLEMENTED; Statsig metrics default is
+off in debug builds. Rollout traces: IMPLEMENTED, enabled only by
+<code>CODEX_ROLLOUT_TRACE_ROOT</code>, no cross-binary replay. Bazel
+build: IMPLEMENTED; its own documentation calls it experimental. Remote
+execution: platform defined, no endpoints checked in. Windows install
+script <code>install.ps1</code>: PLATFORM-SPECIFIC. History figures:
+computed from git, author names not deduplicated. Read in code, not
+run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>No metrics from a local build</td>
+<td>Statsig exporter resolves to <code>None</code> in debug builds</td>
+<td><code>resolve_exporter</code></td>
+</tr>
+<tr>
+<td>Metrics continue after <code>[analytics] enabled = false</code></td>
+<td>A custom OTLP metrics exporter is configured</td>
+<td><code>otel.metrics_exporter</code></td>
+</tr>
+<tr>
+<td>A trace bundle will not reduce</td>
+<td>A different binary wrote it</td>
+<td><code>rollout-trace/AGENTS.md</code></td>
+</tr>
+<tr>
+<td><code>/feedback</code> logs miss early startup</td>
+<td>The ring kept only the newest 4 MiB</td>
+<td><code>DEFAULT_MAX_BYTES</code></td>
+</tr>
+<tr>
+<td>An integration test hangs waiting for a turn</td>
+<td>No SSE response mounted for a request</td>
+<td><code>mount_sse_once</code>, <code>single_request</code></td>
+</tr>
+<tr>
+<td>Bazel CI fails after a dependency bump</td>
+<td><code>MODULE.bazel.lock</code> is stale</td>
+<td><code>just bazel-lock-check</code></td>
+</tr>
+<tr>
+<td>A prerelease tag never reaches npm</td>
+<td>The version does not match <code>X.Y.Z-alpha.N</code></td>
+<td><code>rust-release.yml</code> publish settings</td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where it lives</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Exporter resolution</td>
+<td><code>codex:codex-rs/otel/src/config.rs</code></td>
+<td><code>resolve_exporter</code></td>
+</tr>
+<tr>
+<td>Metric names</td>
+<td><code>codex:codex-rs/otel/src/metrics/names.rs</code></td>
+<td><code>TOOL_CALL_COUNT_METRIC</code></td>
+</tr>
+<tr>
+<td>Feedback log ring</td>
+<td><code>codex:codex-rs/feedback/src/lib.rs</code></td>
+<td><code>DEFAULT_MAX_BYTES</code></td>
+</tr>
+<tr>
+<td>Trace bundle layout</td>
+<td><code>codex:codex-rs/rollout-trace/src/bundle.rs</code></td>
+<td><code>REDUCED_TRACE_SCHEMA_VERSION</code></td>
+</tr>
+<tr>
+<td>Doctor command</td>
+<td><code>codex:codex-rs/cli/src/doctor.rs</code></td>
+<td><code>DoctorCommand</code></td>
+</tr>
+<tr>
+<td>Mock Responses server</td>
+<td><code>codex:codex-rs/core/tests/common/responses.rs</code></td>
+<td><code>start_mock_server</code></td>
+</tr>
+<tr>
+<td>Bazel crate macro</td>
+<td><code>codex:defs.bzl</code></td>
+<td><code>codex_rust_crate</code></td>
+</tr>
+<tr>
+<td>npm platform packages</td>
+<td><code>codex:codex-cli/scripts/build_npm_package.py</code></td>
+<td><code>CODEX_PLATFORM_PACKAGES</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Why does a debug build send no metrics by
+default?</strong><br />
+<code>resolve_exporter</code> maps the default <code>Statsig</code>
+exporter to <code>None</code> when <code>debug_assertions</code> is
+on.</p>
+<p><strong>Where do <code>/feedback</code> logs come from, and how much
+is kept?</strong><br />
+A <code>tracing</code> layer writes them into an in-memory ring that
+keeps the newest 4 MiB.</p>
+<p><strong>What does the mock Responses server replace in an integration
+test?</strong><br />
+Only the model endpoint; config, session, client, SSE parsing, and
+events all run for real.</p>
+<p><strong>Which build system is the source of truth for crates and
+features?</strong><br />
+Cargo; Bazel imports crates from <code>Cargo.toml</code> and
+<code>Cargo.lock</code> through <code>rules_rs</code>.</p>
+<p><strong>What decides whether a tagged release is published to
+npm?</strong><br />
+The version string: <code>X.Y.Z</code> publishes to the default tag,
+<code>X.Y.Z-alpha.N</code> (or <code>X.Y.Z-alpha.N.M</code>) to
+<code>alpha</code>, others are skipped.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch25-config-auth.html">&larr; 25. Configuration, Features, and Sign-In</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch27-patterns.html">27. Design Patterns in Codex &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>21. The App Server and Its Protocol | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch20-multi-agent.html">&larr; 20. Many Agents, One Tree</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch22-tui.html">22. The Terminal UI &rarr;</a></nav>
+<main>
+<div class="partbanner"><p class="partname">Part VI. The Runtime and Its Surfaces</p><p>The app server that hosts threads, and the terminal, headless, and SDK clients that talk to it.</p></div>
+<h1 id="the-app-server-and-its-protocol">21. The App Server and Its
+Protocol</h1>
+<div class="bigidea">
+<p>Every Codex client reaches the engine through one runtime,
+<code>codex app-server</code>, and one protocol: JSON-RPC messages
+without the version field, declared once in a macro table that also
+generates TypeScript and JSON Schema. A client starts threads and turns
+with requests, follows progress through notifications, and answers
+approvals when the server sends requests of its own.</p>
+</div>
+<p><a href="ch04-threads-sessions.html">Chapter 4</a> described the
+engine’s own protocol: <code>Op</code> submissions go into a
+<code>CodexThread</code>, and <code>Event</code> values come out. No
+user-facing client speaks that protocol directly. The terminal user
+interface (TUI), <code>codex exec</code>, the Python software
+development kit (SDK), and remote clients all speak a second protocol to
+a second component, the app server, which hosts <code>codex-core</code>
+and translates between the two. The <code>codex-tui</code> crate does
+not even depend on <code>codex-core</code>; it reaches the engine only
+through <code>codex-app-server-client</code>.</p>
+<p>This chapter explains that runtime and its wire contract: why one
+server serves every client, its transports, the message shapes, the
+macro table behind 194 client methods, the lifecycle a client observes,
+approvals as server-to-client requests, schema export, and experimental
+gating. <a href="ch22-tui.html">Chapters 22</a> and 23 show the clients
+built on it.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch21-app-server.png"
+alt="Clients reach the app server through one of several transports; MessageProcessor checks the handshake and experimental gate, request processors queue work per thread and call codex-core, and engine events come back through an event mapper and an outgoing router that filters what each connection may see." />
+<figcaption aria-hidden="true">Clients reach the app server through one
+of several transports; MessageProcessor checks the handshake and
+experimental gate, request processors queue work per thread and call
+codex-core, and engine events come back through an event mapper and an
+outgoing router that filters what each connection may see.</figcaption>
+</figure>
+<p>Read the loop clockwise from the left. A client sends a JSON-RPC
+message over its transport: the TUI through a Unix socket or in-process
+channels, <code>codex exec</code> through channels, the Python SDK
+through stdin and stdout. <code>MessageProcessor</code> rejects anything
+sent before <code>initialize</code> and anything experimental the client
+did not opt into, then turns the message into a typed
+<code>ClientRequest</code>. A request processor queues it behind earlier
+work on the same thread and calls into <code>codex-core</code>, for a
+turn through <code>CodexThread::start_or_steer_turn</code>. Engine
+events flow back through the event mapper, which emits version 2
+notifications and server requests, and the outgoing router writes each
+message only to connections allowed to see it. The dashed line is remote
+control: the app server dials out to a relay instead of listening.</p>
+<h2 id="one-runtime-for-every-client">One runtime for every client</h2>
+<h3 id="the-seam">The seam</h3>
+<p>The app server is the only crate that turns the engine into a
+service. At the pinned commit only three workspace crates depend on
+<code>codex-app-server</code>: <code>codex-app-server-client</code>,
+<code>codex-cli</code>, and <code>codex-exec-server-cli</code>. The TUI
+and <code>codex exec</code> both use
+<code>codex-app-server-client</code>, whose <code>AppServerClient</code>
+enum has three variants: <code>InProcess</code>, <code>Remote</code>,
+and <code>Cloud</code>. A client written against that enum gets the same
+requests, notifications, and server requests whether the server runs in
+its own process, in a background daemon, or on another machine.</p>
+<p>This is the ports-and-adapters pattern applied to a whole product.
+The protocol is the port, and each transport is an adapter. The engine
+knows a client only by the <code>clientInfo</code> it declares at
+<code>initialize</code>. A new client needs no engine code, and an
+engine change reaches every client at once.</p>
+<p>The public record explains how the design got here. OpenAI’s
+engineering post “Unlocking the Codex harness: how we built the App
+Server” (February 4, 2026) describes an earlier attempt to expose Codex
+as a Model Context Protocol (MCP) server, which proved hard to fit to
+the VS Code extension. The first JSON-RPC protocol then mirrored the
+TUI’s own event loop, and the post called moving the TUI onto the app
+server future work. At this commit that move is done: the
+<code>tui_app_server</code> feature flag is REMOVED, and its doc comment
+says the TUI “now always uses the app-server implementation.”</p>
+<h3 id="what-the-seam-costs">What the seam costs</h3>
+<p>The protocol boundary is not free, even in one process.
+<code>codex_app_server::in_process</code> runs the same
+<code>MessageProcessor</code> on Tokio tasks and replaces sockets with
+bounded channels. Its module comment states the trade-off directly:
+requests are typed <code>ClientRequest</code> values, yet responses
+“still come back through the same JSON-RPC result envelope,” which
+“keeps in-process behavior aligned with app-server rather than creating
+a second execution contract.” The TUI and <code>codex exec</code> pay a
+serialization step on every response to keep one contract.</p>
+<p>The second trade-off is memory.
+<code>InProcessAppServerClient::start</code> keeps its command queue
+bounded but makes the event queue unbounded, because a bounded one “can
+deadlock a foreground request whose response is behind unread
+notifications.” Memory can grow if a consumer stalls, but a response
+never waits behind a notification nobody reads.</p>
+<h2 id="transports">Transports</h2>
+<p><code>AppServerTransport::from_listen_url</code> parses the
+<code>--listen</code> flag of <code>codex app-server</code>. The default
+is <code>stdio://</code>, and <code>--stdio</code> is shorthand for it.
+The table compares the listeners with the two transports that need no
+listener.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Endpoint</th>
+<th>Variant</th>
+<th>Framing</th>
+<th>Typical user</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>stdio://</code></td>
+<td><code>Stdio</code></td>
+<td>One JSON object per line</td>
+<td>Python SDK, spawned hosts</td>
+</tr>
+<tr>
+<td><code>unix://</code> or <code>unix://PATH</code></td>
+<td><code>UnixSocket</code></td>
+<td>WebSocket frames over the socket</td>
+<td>TUI to the local daemon</td>
+</tr>
+<tr>
+<td><code>ws://IP:PORT</code></td>
+<td><code>WebSocket</code></td>
+<td>WebSocket over TCP</td>
+<td>Remote clients</td>
+</tr>
+<tr>
+<td><code>off</code></td>
+<td><code>Off</code></td>
+<td>No local listener</td>
+<td>Remote control only</td>
+</tr>
+<tr>
+<td>none</td>
+<td>in-process</td>
+<td>Typed values in channels</td>
+<td>Embedded TUI, <code>codex exec</code></td>
+</tr>
+</tbody>
+</table>
+<p>A bare <code>unix://</code> resolves to
+<code>CODEX_HOME/app-server-control/app-server-control.sock</code>. The
+Unix socket carries WebSocket frames rather than raw lines; the client
+side in <code>codex-app-server-remote-client</code> performs a WebSocket
+handshake against the placeholder URL <code>ws://localhost/rpc</code>
+over the socket. The TCP WebSocket listener also serves
+<code>GET /readyz</code> and <code>GET /healthz</code>, rejects any HTTP
+request that carries an <code>Origin</code> header (a defense against
+browser pages), and accepts <code>--ws-auth</code> with either a
+capability token or a signed JSON Web Token (JWT) bearer token. With
+<code>off</code>, startup fails with “no transport configured; use
+–listen or enable remote control” unless remote control is on.</p>
+<h3 id="the-local-daemon">The local daemon</h3>
+<p>The daemon is not a separate program.
+<code>codex-app-server-daemon</code> spawns the same binary as
+<code>codex app-server --listen unix://</code>, adding
+<code>--remote-control</code> when that setting is on, and keeps
+<code>daemon.pid</code>, <code>daemon.lock</code>, and
+<code>settings.json</code> in <code>CODEX_HOME/app-server-daemon</code>.
+It waits up to 30 seconds for readiness on macOS and Linux and 10
+seconds elsewhere, polling every 50 milliseconds; a comment notes that a
+Linux cold start from a rotational disk “can take more than ten
+seconds.” <code>codex app-server daemon</code> exposes
+<code>start</code>, <code>stop</code>, <code>restart</code>, and
+<code>version</code>, plus subcommands for bootstrap, updates, and
+remote control. <a href="ch22-tui.html">Chapter 22</a> shows how the TUI
+starts and attaches to it.</p>
+<h3 id="remote-control">Remote control</h3>
+<p>Remote control inverts the connection. Instead of listening, the app
+server opens an outbound WebSocket to a relay.
+<code>normalize_remote_control_url</code> joins
+<code>wham/remote/control/server</code> onto the configured base URL,
+and a test fixture in the same file shows the production form
+<code>wss://chatgpt.com/backend-api/wham/remote/control/server</code>.
+Remote clients reach the server through that relay and enter the same
+router with origin <code>ConnectionOrigin::RemoteControl</code>. How the
+relay authorizes them is not visible in this repository.</p>
+<h3 id="backpressure">Backpressure</h3>
+<p>Every transport feeds one bounded queue of
+<code>CHANNEL_CAPACITY</code>, which is 128 events. When it is full,
+<code>enqueue_incoming_message</code> treats requests and other messages
+differently. A request is answered at once with error code
+<code>-32001</code> and the message “Server overloaded; retry later.” A
+response or notification waits for space. The asymmetry matches who can
+recover: a sender can retry a request, but a lost approval response
+would leave the engine waiting.</p>
+<h2 id="the-wire-format">The wire format</h2>
+<h3 id="json-rpc-without-the-version-field">JSON-RPC without the version
+field</h3>
+<p>The protocol borrows JSON-RPC 2.0 shapes and drops one field. The
+module comment in <code>codex-rs/app-server-protocol/src/rpc.rs</code>
+is two lines long:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="co">//! We do not do true JSON-RPC 2.0, as we neither send nor expect the</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="co">//! &quot;jsonrpc&quot;: &quot;2.0&quot; field.</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="co">// ...</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="at">#[</span>serde<span class="at">(</span>untagged<span class="at">)]</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">enum</span> JSONRPCMessage <span class="op">{</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    Request(JSONRPCRequest)<span class="op">,</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    Notification(JSONRPCNotification)<span class="op">,</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    Response(JSONRPCResponse)<span class="op">,</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>    <span class="bu">Error</span>(JSONRPCError)<span class="op">,</span></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>The enum is untagged, so serde tells the four kinds apart by their
+fields. A request has <code>id</code>, <code>method</code>, and optional
+<code>params</code>. A notification has <code>method</code> and no
+<code>id</code>. A response has <code>id</code> and <code>result</code>.
+An error has <code>id</code> and <code>error</code> with
+<code>code</code>, <code>message</code>, and optional <code>data</code>.
+The code gives no reason for dropping the version field. The likely one,
+and it is an inference, is that the field never varies: it adds bytes to
+every line and tells the receiver nothing the shape does not already
+say. The App Server post describes the result as a lighter variant of
+JSON-RPC. The constant <code>JSONRPC_VERSION</code> still exists in the
+file, unused. A client that sends the field is accepted, because these
+structs do not deny unknown fields, but it never sees the field in
+replies.</p>
+<p><code>RequestId</code> is untagged too: a string or a 64-bit integer.
+The Python SDK sends <code>uuid4</code> strings; the Rust test clients
+send integers. The server numbers its own requests from an
+<code>AtomicI64</code> that starts at 0. Ids in the two directions never
+collide in meaning, because a response always answers a request that
+went the other way. <code>JSONRPCRequest</code> also has an optional
+<code>trace</code> field that carries World Wide Web Consortium (W3C)
+trace context, so a client can stitch its spans to the server’s.</p>
+<h3 id="a-real-exchange">A real exchange</h3>
+<p>The stdio test in
+<code>codex-rs/app-server/tests/suite/v2/connection_handling_stdio_tests.rs</code>
+spawns the binary and writes this line to its stdin:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span><span class="dt">&quot;id&quot;</span><span class="fu">:</span> <span class="dv">1</span><span class="fu">,</span> <span class="dt">&quot;method&quot;</span><span class="fu">:</span> <span class="st">&quot;initialize&quot;</span><span class="fu">,</span> <span class="dt">&quot;params&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;clientInfo&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;name&quot;</span><span class="fu">:</span> <span class="st">&quot;stdio-stderr-test&quot;</span><span class="fu">,</span> <span class="dt">&quot;version&quot;</span><span class="fu">:</span> <span class="st">&quot;1&quot;</span><span class="fu">}}}</span></span></code></pre></div>
+<p>It then reads one line from stdout and asserts that it parses as
+<code>JSONRPCMessage::Response</code>. A client normally follows with
+the notification <code>{"method": "initialized"}</code>. The server does
+not depend on it: <code>MessageProcessor::process_notification</code>
+only logs client notifications. What matters is <code>initialize</code>
+itself. Any other request before it gets “Not initialized”, and a second
+<code>initialize</code> gets “Already initialized”.</p>
+<p>The <code>initialize</code> parameters also carry capabilities. The
+test <code>serialize_initialize_capabilities</code> in
+<code>common.rs</code> shows <code>experimentalApi</code>,
+<code>requestAttestation</code>, and
+<code>optOutNotificationMethods</code>, which names notifications the
+connection never wants, such as
+<code>item/agentMessage/delta</code>.</p>
+<h2 id="one-table-declares-the-protocol">One table declares the
+protocol</h2>
+<h3 id="the-macro">The macro</h3>
+<p>Every method lives in one file,
+<code>codex-rs/app-server-protocol/src/protocol/common.rs</code>, as a
+row inside a declarative macro call. The <code>turn/start</code> row
+reads:</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>TurnStart <span class="op">=&gt;</span> <span class="st">&quot;turn/start&quot;</span> <span class="op">{</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    params<span class="op">:</span> <span class="pp">v2::</span>TurnStartParams<span class="op">,</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    inspect_params<span class="op">:</span> <span class="cn">true</span><span class="op">,</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    serialization<span class="op">:</span> thread_id(params<span class="op">.</span>thread_id)<span class="op">,</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    response<span class="op">:</span> <span class="pp">v2::</span>TurnStartResponse<span class="op">,</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a><span class="op">},</span></span></code></pre></div>
+<p>From each row, <code>client_request_definitions!</code> generates a
+variant of <code>ClientRequest</code> tagged by <code>method</code>,
+with the id field renamed from <code>request_id</code> to
+<code>id</code>; the matching <code>ClientResponse</code> variant;
+<code>method_name()</code>; and <code>serialization_scope()</code>.
+Three sibling macros do the same for server requests, server
+notifications, and client notifications. One row is the single source
+for the Rust enum, the wire name, the TypeScript type, and the JSON
+Schema. This is the registry pattern implemented at compile time: adding
+a method means adding one row.</p>
+<p>The <code>serialization</code> field decides ordering.
+<code>MessageProcessor</code> reads <code>serialization_scope()</code>
+for each request. A request with a scope, such as
+<code>Thread { thread_id }</code>, joins a queue keyed by that scope in
+<code>RequestSerializationQueues</code> and runs only after earlier
+requests with the same key. A request with no scope runs at once on its
+own Tokio task. So two <code>turn/start</code> requests on one thread
+run in order, while a file search runs beside them.</p>
+<h3 id="what-the-table-declares">What the table declares</h3>
+<p>A count over the four tables gives 194 client request methods, 8
+server requests with slash names, 89 server notifications, and 1 client
+notification, <code>initialized</code>. Of the 194 client methods, 81
+carry <code>#[experimental(...)]</code>; so do 26 of the 89
+notifications. The next table groups the client methods by the first
+segment of their wire name (counted by script).</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Family</th>
+<th>Methods</th>
+<th>Experimental</th>
+<th>Examples</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>thread/*</code></td>
+<td>61</td>
+<td>34</td>
+<td><code>thread/start</code>, <code>thread/resume</code>,
+<code>thread/fork</code></td>
+</tr>
+<tr>
+<td><code>account/*</code></td>
+<td>19</td>
+<td>6</td>
+<td><code>account/read</code>, <code>account/login/start</code></td>
+</tr>
+<tr>
+<td><code>plugin/*</code></td>
+<td>13</td>
+<td>1</td>
+<td><code>plugin/list</code>, <code>plugin/install</code></td>
+</tr>
+<tr>
+<td><code>fs/*</code></td>
+<td>9</td>
+<td>0</td>
+<td><code>fs/readFile</code>, <code>fs/watch</code></td>
+</tr>
+<tr>
+<td><code>project/*</code>, <code>remoteControl/*</code></td>
+<td>7 each</td>
+<td>7 each</td>
+<td><code>project/list</code>, <code>remoteControl/enable</code></td>
+</tr>
+<tr>
+<td><code>turn/*</code></td>
+<td>4</td>
+<td>1</td>
+<td><code>turn/start</code>, <code>turn/steer</code>,
+<code>turn/interrupt</code></td>
+</tr>
+<tr>
+<td>32 other families</td>
+<td>74</td>
+<td>25</td>
+<td><code>config/read</code>, <code>skills/list</code>,
+<code>review/start</code></td>
+</tr>
+</tbody>
+</table>
+<p>The notifications split the same way: <code>thread/*</code> has 34,
+<code>item/*</code> 14, and <code>turn/*</code> 5. The server request
+table also keeps two version 1 variants, <code>ApplyPatchApproval</code>
+and <code>ExecCommandApproval</code>, without slash names; they
+serialize as <code>applyPatchApproval</code> and
+<code>execCommandApproval</code>. The version 2 event path sends the
+slash-named requests instead, but both the TUI and
+<code>codex exec</code> still match the old variants. Their parameter
+types, like <code>InitializeParams</code>, live in
+<code>protocol/v1</code>; most other types live in 50 files under
+<code>protocol/v2</code>.</p>
+<h2 id="threads-turns-and-items">Threads, turns, and items</h2>
+<h3 id="the-lifecycle-a-client-sees">The lifecycle a client sees</h3>
+<p>A client’s view of the engine has three nested objects. A thread is a
+conversation. A turn is one user input and the work that answers it. An
+item is a typed unit inside a turn; the generated
+<code>ThreadItem</code> type has 19 variants, including
+<code>userMessage</code>, <code>agentMessage</code>,
+<code>reasoning</code>, <code>commandExecution</code>,
+<code>fileChange</code>, <code>mcpToolCall</code>, and
+<code>contextCompaction</code>. Each object has a start notification and
+an end notification, and items have deltas in between.</p>
+<ol type="1">
+<li>The client sends <code>thread/start</code> and receives
+<code>ThreadStartResponse</code> with the thread, the resolved model,
+and the effective approval and sandbox settings. The server also
+broadcasts <code>thread/started</code>.</li>
+<li>The client sends <code>turn/start</code> with <code>threadId</code>
+and an <code>input</code> array, for example
+<code>[{"type": "text", "text": "run python"}]</code>. The response
+arrives at once and holds a <code>Turn</code> with status
+<code>inProgress</code> and no items.</li>
+<li>The server sends <code>turn/started</code>, then
+<code>item/started</code>, any deltas such as
+<code>item/agentMessage/delta</code> (with <code>threadId</code>,
+<code>turnId</code>, <code>itemId</code>, and <code>delta</code>), and
+<code>item/completed</code> for each item.</li>
+<li>The server sends <code>turn/completed</code> with the final
+<code>Turn</code>, whose status is <code>completed</code>,
+<code>interrupted</code>, or <code>failed</code>.</li>
+</ol>
+<p>The early response is a design choice. <code>turn_start_inner</code>
+calls <code>CodexThread::start_or_steer_turn</code> and returns as soon
+as the engine accepts the input, so no request stays pending for the
+minutes a turn can take. The same call also steers: if a turn is already
+running, the engine adds the input to it and returns
+<code>TurnInputSubmission::Steered</code> instead of
+<code>Started</code>. A draining server returns a dedicated error. <a
+href="ch05-turn-loop.html">Chapter 5</a> shows what the engine does with
+that input.</p>
+<p>Notifications are small and typed. The test
+<code>serialize_thread_status_changed_notification</code> in
+<code>common.rs</code> pins this shape:</p>
+<div class="sourceCode" id="cb4"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span><span class="dt">&quot;method&quot;</span><span class="fu">:</span> <span class="st">&quot;thread/status/changed&quot;</span><span class="fu">,</span> <span class="dt">&quot;params&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;threadId&quot;</span><span class="fu">:</span> <span class="st">&quot;thr_123&quot;</span><span class="fu">,</span> <span class="dt">&quot;status&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;idle&quot;</span><span class="fu">}}}</span></span></code></pre></div>
+<h3 id="output-schemas-and-other-turn-options">Output schemas and other
+turn options</h3>
+<p><code>TurnStartParams</code> carries per-turn overrides:
+<code>cwd</code>, <code>approvalPolicy</code>,
+<code>sandboxPolicy</code>, <code>model</code>, and others, each
+documented as applying “for this turn and subsequent turns.” Its
+<code>outputSchema</code> field becomes the core field
+<code>final_output_json_schema</code>, which the model client sends as a
+JSON Schema text format named <code>codex_output_schema</code>. <a
+href="ch23-headless.html">Chapter 23</a> shows
+<code>codex exec --output-schema</code> using it.</p>
+<h2 id="approvals-are-server-requests">Approvals are server
+requests</h2>
+<h3 id="eight-requests-the-server-can-send">Eight requests the server
+can send</h3>
+<p>When the engine needs a decision it cannot make alone, the app server
+sends a JSON-RPC request to the client and waits for the response. The
+eight slash-named server requests are below.</p>
+<table>
+<thead>
+<tr>
+<th>Method</th>
+<th>Asks the client to</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>item/commandExecution/requestApproval</code></td>
+<td>Approve a shell command</td>
+</tr>
+<tr>
+<td><code>item/fileChange/requestApproval</code></td>
+<td>Approve a patch</td>
+</tr>
+<tr>
+<td><code>item/permissions/requestApproval</code></td>
+<td>Grant extra permissions</td>
+</tr>
+<tr>
+<td><code>item/tool/requestUserInput</code></td>
+<td>Answer a question from a tool</td>
+</tr>
+<tr>
+<td><code>mcpServer/elicitation/request</code></td>
+<td>Answer an MCP server’s form</td>
+</tr>
+<tr>
+<td><code>item/tool/call</code></td>
+<td>Run a client-side dynamic tool</td>
+</tr>
+<tr>
+<td><code>account/chatgptAuthTokens/refresh</code></td>
+<td>Refresh host-managed tokens</td>
+</tr>
+<tr>
+<td><code>attestation/generate</code></td>
+<td>Produce an attestation header</td>
+</tr>
+</tbody>
+</table>
+<p>Inverting the direction keeps the engine’s pause visible on the wire.
+<code>OutgoingMessageSender::send_request</code> assigns the next server
+id, stores a one-shot channel under it, and writes the request;
+<code>MessageProcessor::process_response</code> completes the channel
+when the answer arrives. This is request correlation by id, the
+mechanism JSON-RPC already uses in the other direction.</p>
+<h3 id="a-round-trip">A round trip</h3>
+<p>The test <code>turn_start_exec_approval_toggle_v2</code> in
+<code>codex-rs/app-server/tests/suite/v2/turn_start.rs</code> drives a
+full approval. A mock model asks for an escalated shell command with
+call id <code>call1</code>, and the configured approval policy is
+<code>on-request</code>. The test asserts this order. The lines below
+show the wire shapes with identifiers elided; the id values are
+illustrative.</p>
+<pre class="text"><code>-&gt; {&quot;id&quot;: 2, &quot;method&quot;: &quot;turn/start&quot;, &quot;params&quot;: {&quot;threadId&quot;: &quot;...&quot;, &quot;input&quot;: [...]}}
+&lt;- {&quot;id&quot;: 2, &quot;result&quot;: {&quot;turn&quot;: {&quot;id&quot;: &quot;...&quot;, &quot;status&quot;: &quot;inProgress&quot;, &quot;items&quot;: []}}}
+&lt;- {&quot;id&quot;: 0, &quot;method&quot;: &quot;item/commandExecution/requestApproval&quot;,
+    &quot;params&quot;: {&quot;threadId&quot;: &quot;...&quot;, &quot;turnId&quot;: &quot;...&quot;, &quot;itemId&quot;: &quot;call1&quot;, &quot;command&quot;: &quot;...&quot;}}
+-&gt; {&quot;id&quot;: 0, &quot;result&quot;: {&quot;decision&quot;: &quot;accept&quot;}}
+&lt;- {&quot;method&quot;: &quot;serverRequest/resolved&quot;, &quot;params&quot;: {&quot;threadId&quot;: &quot;...&quot;, &quot;requestId&quot;: 0}}
+&lt;- {&quot;method&quot;: &quot;item/completed&quot;, &quot;params&quot;: {&quot;item&quot;: {&quot;type&quot;: &quot;commandExecution&quot;, &quot;id&quot;: &quot;call1&quot;}}}
+&lt;- {&quot;method&quot;: &quot;turn/completed&quot;, &quot;params&quot;: {&quot;threadId&quot;: &quot;...&quot;, &quot;turn&quot;: {&quot;status&quot;: &quot;completed&quot;}}}</code></pre>
+<p>The test checks that <code>serverRequest/resolved</code> arrives
+before <code>turn/completed</code> and that the command item completes
+with exit code 0. It also checks a redaction detail: the approval
+request shows the command as the model wrote it, bearer token included,
+while the completed item shows <code>[REDACTED_SECRET]</code> in its
+place. The serialization test <code>serialize_server_response</code>
+pins the decision spelling:
+<code>{"decision": "acceptForSession"}</code>.</p>
+<h3 id="from-decision-to-engine">From decision to engine</h3>
+<p><code>on_command_execution_request_approval_response</code> in
+<code>bespoke_event_handling.rs</code> maps the client’s answer onto the
+engine’s <code>ReviewDecision</code>. The six decisions are
+<code>accept</code>, <code>acceptForSession</code>,
+<code>acceptWithExecpolicyAmendment</code>,
+<code>applyNetworkPolicyAmendment</code>, <code>decline</code>, and
+<code>cancel</code>. <code>decline</code> becomes a denial and the turn
+continues; <code>cancel</code> becomes
+<code>ReviewDecision::Abort</code> and also interrupts the turn. The
+handler then submits <code>Op::ExecApproval</code> to the
+<code>CodexThread</code>. If the client answers with a JSON-RPC error or
+an unparseable result, the handler calls
+<code>fail_exec_approval</code>, and the engine treats the command as
+denied with the reason “approval request failed.” That failure path is
+what <code>codex exec</code> relies on when it rejects approvals (see <a
+href="ch23-headless.html">Chapter 23</a>). The policy that decides when
+to ask belongs to <a href="ch13-approvals.html">Chapter 13</a>.</p>
+<h2 id="schemas-gating-and-versions">Schemas, gating, and versions</h2>
+<h3 id="schema-export">Schema export</h3>
+<p><code>codex app-server generate-ts --out DIR</code> writes TypeScript
+bindings, and <code>generate-json-schema --out DIR</code> writes a JSON
+Schema bundle; both accept <code>--experimental</code> to include
+experimental methods and fields. The help text marks both commands
+“[experimental]”. The repository checks in the output under
+<code>app-server-protocol/schema/</code>: 95 top-level TypeScript files,
+712 under <code>v2/</code>, and bundles such as
+<code>codex_app_server_protocol.v2.schemas.json</code>. The Python SDK
+generates its pydantic models from that bundle.</p>
+<p>The export path has a twist. In non-test builds, the
+<code>JsonSchema</code> and <code>TS</code> derives resolve to no-op
+macros from <code>codex_app_server_protocol_noop_macros</code>; the real
+<code>schemars</code> and <code>ts_rs</code> derives run only under
+<code>cfg(test)</code>. The shipping binary therefore cannot compute
+schemas. Instead, <code>precomputed_exports.rs</code> embeds two
+zstd-compressed snapshots with <code>include_bytes!</code>, one stable
+and one experimental, and the generate commands unpack them. The no-op
+crate’s doc comment gives the reason: normal builds keep the annotations
+readable but avoid “generating implementations that cannot be reached at
+runtime.” Tests in <code>schema_fixtures_tests.rs</code>, such as
+<code>experimental_precomputed_exports_match_generated</code>,
+regenerate the exports with the real derives and fail if they differ
+from the snapshots or the checked-in files.</p>
+<h3 id="experimental-gating">Experimental gating</h3>
+<p>A client opts into experimental surface with
+<code>capabilities.experimentalApi: true</code> at
+<code>initialize</code>. The gate then works in three places:</p>
+<ol type="1">
+<li><strong>Requests.</strong>
+<code>dispatch_initialized_client_request</code> asks the request for
+its <code>experimental_reason()</code> and, without the capability,
+rejects it with “<code>&lt;reason&gt;</code> requires experimentalApi
+capability”. Rows marked <code>inspect_params: true</code> gate
+individual fields, so a stable <code>thread/start</code> with one
+experimental field is still refused.</li>
+<li><strong>Notifications.</strong>
+<code>should_skip_notification_for_connection</code> drops experimental
+notifications for connections without the capability, and drops any
+method the client listed in <code>optOutNotificationMethods</code>.</li>
+<li><strong>Server requests.</strong>
+<code>filter_outgoing_message_for_connection</code> calls
+<code>strip_experimental_fields</code> on command approval requests,
+which today clears only <code>additionalPermissions</code>. A TODO in
+the source calls the per-field stripping a stopgap.</li>
+</ol>
+<p>A comment in <code>initialize_processor.rs</code> warns that the
+capability is per connection, which behaves oddly when two clients share
+a thread and only one opted in. The TUI, <code>codex exec</code>, and
+the Python SDK all opt in.</p>
+<h3 id="versions">Versions</h3>
+<p>The protocol has no version number. <code>InitializeResponse</code>
+returns <code>userAgent</code>, <code>codexHome</code>,
+<code>platformFamily</code>, and <code>platformOs</code>, and nothing
+that negotiates a revision. Compatibility rests on the <code>v1</code>
+and <code>v2</code> type namespaces, the experimental gate, and exported
+schemas a client can pin. The App Server post says the IDE and desktop
+clients pin a tested binary, which fits that model. The daemon adds its
+own check, comparing a launching client’s feature flags with the running
+server’s (see <a href="ch22-tui.html">Chapter 22</a>).</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong> App server
+as the only client path for the TUI and <code>codex exec</code>:
+IMPLEMENTED (<code>tui_app_server</code> is REMOVED, default true).
+Experimental methods: 81 of 194 client methods and 26 of 89
+notifications, gated by <code>experimentalApi</code>.
+<code>generate-ts</code> and <code>generate-json-schema</code>: labeled
+“[experimental]” in help. <code>remote_control</code> feature flag:
+REMOVED, default false; remote control is now a daemon and CLI setting.
+<code>daemon_updates</code>: STABLE, on by default. Read in code and
+tests, not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Every request returns “Not initialized”</td>
+<td>Client skipped <code>initialize</code></td>
+<td>Send <code>initialize</code> first, once</td>
+</tr>
+<tr>
+<td>“… requires experimentalApi capability”</td>
+<td>Experimental method or field without opt-in</td>
+<td><code>capabilities.experimentalApi</code></td>
+</tr>
+<tr>
+<td>A notification never arrives</td>
+<td>Experimental, or listed in
+<code>optOutNotificationMethods</code></td>
+<td><code>should_skip_notification_for_connection</code></td>
+</tr>
+<tr>
+<td>Error <code>-32001</code> “Server overloaded”</td>
+<td>Incoming queue of 128 full</td>
+<td>Retry the request with backoff</td>
+</tr>
+<tr>
+<td>Browser page cannot open <code>ws://</code></td>
+<td>Listener rejects any <code>Origin</code> header</td>
+<td><code>reject_requests_with_origin_header</code></td>
+</tr>
+<tr>
+<td>Approval answered, command still denied</td>
+<td>Result did not parse as a decision</td>
+<td><code>fail_exec_approval</code> path</td>
+</tr>
+<tr>
+<td>Generated types miss a method</td>
+<td>Exported without <code>--experimental</code></td>
+<td>Rerun with <code>--experimental</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where it lives</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Wire message types</td>
+<td><code>codex:codex-rs/app-server-protocol/src/rpc.rs</code></td>
+<td><code>JSONRPCMessage</code></td>
+</tr>
+<tr>
+<td>Method table macro</td>
+<td><code>codex:codex-rs/app-server-protocol/src/protocol/common.rs</code></td>
+<td><code>client_request_definitions</code></td>
+</tr>
+<tr>
+<td>Listen URL parsing</td>
+<td><code>codex:codex-rs/app-server-transport/src/transport/mod.rs</code></td>
+<td><code>from_listen_url</code></td>
+</tr>
+<tr>
+<td>Overload reply</td>
+<td><code>codex:codex-rs/app-server-transport/src/transport/mod.rs</code></td>
+<td><code>OVERLOADED_ERROR_CODE</code></td>
+</tr>
+<tr>
+<td>Initialize and gate</td>
+<td><code>codex:codex-rs/app-server/src/message_processor.rs</code></td>
+<td><code>dispatch_initialized_client_request</code></td>
+</tr>
+<tr>
+<td>Turn start handler</td>
+<td><code>codex:codex-rs/app-server/src/request_processors/turn_processor.rs</code></td>
+<td><code>turn_start_inner</code></td>
+</tr>
+<tr>
+<td>Approval response mapping</td>
+<td><code>codex:codex-rs/app-server/src/bespoke_event_handling.rs</code></td>
+<td><code>on_command_execution_request_approval_response</code></td>
+</tr>
+<tr>
+<td>Precomputed schemas</td>
+<td><code>codex:codex-rs/app-server-protocol/src/precomputed_exports.rs</code></td>
+<td><code>STABLE_EXPORTS</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Why does a turn/start response arrive before the turn
+finishes?</strong><br />
+<code>turn_start_inner</code> returns once the engine accepts the input;
+the work streams as notifications.</p>
+<p><strong>What happens when the incoming queue is full?</strong><br />
+Requests get error <code>-32001</code> at once; responses and
+notifications wait for space.</p>
+<p><strong>How does the server keep two requests on one thread in
+order?</strong><br />
+Each row declares a serialization scope, and requests with the same key
+share a queue.</p>
+<p><strong>How does the shipping binary export schemas when its derives
+are no-ops?</strong><br />
+It unpacks zstd snapshots embedded at build time, which a test keeps in
+sync with the code.</p>
+<p><strong>What does the engine do if a client answers an approval with
+an error?</strong><br />
+<code>fail_exec_approval</code> denies the command with “approval
+request failed,” and the turn continues.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch20-multi-agent.html">&larr; 20. Many Agents, One Tree</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch22-tui.html">22. The Terminal UI &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

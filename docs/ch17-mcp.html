@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>17. MCP: Tools from Other Processes | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch16-network-guardian.html">&larr; 16. The Network Proxy and the Guardian</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch18-skills-plugins-hooks.html">18. Skills, Plugins, and Hooks &rarr;</a></nav>
+<main>
+<div class="partbanner"><p class="partname">Part V. Extending Codex</p><p>MCP servers, skills, plugins, hooks, extensions, and agents that spawn other agents.</p></div>
+<h1 id="mcp-tools-from-other-processes">17. MCP: Tools from Other
+Processes</h1>
+<div class="bigidea">
+<p>Codex is an MCP client. It starts each configured server over stdio
+or streamable HTTP, lists its tools, renames them so the model sees
+short, unique names, and passes every call through an approval gate that
+reads the server’s own hints about what the tool does. The server runs
+in another process; Codex owns the names, the timeouts, the approval,
+and the truncation.</p>
+</div>
+<p>The Model Context Protocol (MCP) is an open protocol for giving a
+model tools that live outside the agent. A server announces tools with
+names, descriptions, and JSON schemas; a client lists and calls them
+over JSON-RPC. It is the main way to add a capability to Codex without
+changing Rust code, and the risk comes with it: the server is someone
+else’s code, its names can be anything, and its tools can delete
+data.</p>
+<p>This chapter follows one MCP tool from configuration to result: the
+<code>[mcp_servers]</code> table, the <code>rmcp-client</code> crate,
+the <code>codex-mcp</code> connection manager, the naming rule, the call
+path, approval, elicitation, and the <code>codex mcp</code> command-line
+interface (CLI). The tool system that hosts MCP tools is in <a
+href="ch09-tool-system.html">Chapter 9</a>, and approvals in general are
+in <a href="ch13-approvals.html">Chapter 13</a>.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch17-mcp-tool-call.png"
+alt="The model calls a namespaced MCP tool; Core binds the call to the live connection, sends an approval action to the policy gate, and on approval asks the connection set to call the raw tool name with a bounded timeout; the server may ask the user a question through an elicitation before it returns a CallToolResult, which Core truncates and hands back to the model." />
+<figcaption aria-hidden="true">The model calls a namespaced MCP tool;
+Core binds the call to the live connection, sends an approval action to
+the policy gate, and on approval asks the connection set to call the raw
+tool name with a bounded timeout; the server may ask the user a question
+through an elicitation before it returns a CallToolResult, which Core
+truncates and hands back to the model.</figcaption>
+</figure>
+<p>The model calls <code>mcp__docs</code> and <code>search</code>.
+Core’s <code>McpHandler</code> binds the call to the connection that is
+live now, so a catalog refresh cannot change which server answers. It
+then raises an <code>ApprovalAction::McpToolCall</code> carrying the
+tool’s annotations and approval mode, and hooks, a reviewer, or the user
+answer. Only an approved call reaches
+<code>PreparedMcpCall::call_with_admission</code>, which sends
+<code>tools/call</code> with the raw tool name over the bound
+connection. The server may send <code>elicitation/create</code> to ask
+the user something, and Codex pauses tool-result delivery until the
+answer comes. The result is truncated to a token budget before the model
+sees it.</p>
+<h2 id="configuring-a-server">Configuring a server</h2>
+<h3 id="the-mcp_servers-table">The <code>[mcp_servers]</code> table</h3>
+<p>Each server is one table in <code>config.toml</code>, keyed by a name
+you choose. It deserializes into <code>McpServerConfig</code> in
+<code>codex-rs/config/src/mcp_types.rs</code>, which flattens a
+transport and adds policy fields. The example below is composed from
+those fields; it is illustrative, not a repository fixture.</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode toml"><code class="sourceCode toml"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[mcp_servers.docs]</span>                      <span class="co"># stdio: &quot;command&quot; is present</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="dt">command</span> <span class="op">=</span> <span class="st">&quot;npx&quot;</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="dt">args</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;-y&quot;</span><span class="op">,</span> <span class="st">&quot;@example/docs-mcp&quot;</span><span class="op">]</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="dt">env_vars</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;GITHUB_TOKEN&quot;</span><span class="op">,</span> <span class="op">{ </span><span class="dt">name</span><span class="op"> =</span> <span class="st">&quot;API_KEY&quot;</span><span class="op">, </span><span class="dt">source</span><span class="op"> =</span> <span class="st">&quot;local&quot;</span><span class="op"> }]</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="dt">startup_timeout_sec</span> <span class="op">=</span> <span class="dv">20</span>                <span class="co"># default 30</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="dt">tool_timeout_sec</span> <span class="op">=</span> <span class="dv">120</span>                  <span class="co"># default 300</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a><span class="dt">required</span> <span class="op">=</span> <span class="cn">true</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a><span class="dt">enabled_tools</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;search&quot;</span><span class="op">,</span> <span class="st">&quot;fetch&quot;</span><span class="op">]</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a><span class="dt">default_tools_approval_mode</span> <span class="op">=</span> <span class="st">&quot;writes&quot;</span>  <span class="co"># auto | prompt | writes | approve</span></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a><span class="kw">[mcp_servers.docs.tools.fetch]</span></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a><span class="dt">approval_mode</span> <span class="op">=</span> <span class="st">&quot;approve&quot;</span></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a><span class="dt">output_token_limit</span> <span class="op">=</span> <span class="dv">4000</span></span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a><span class="kw">[mcp_servers.linear]</span>                    <span class="co"># streamable HTTP: &quot;url&quot; is present</span></span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a><span class="dt">url</span> <span class="op">=</span> <span class="st">&quot;https://mcp.example.com/mcp&quot;</span></span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a><span class="dt">bearer_token_env_var</span> <span class="op">=</span> <span class="st">&quot;LINEAR_TOKEN&quot;</span></span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a><span class="dt">startup_readiness</span> <span class="op">=</span> <span class="st">&quot;catalog&quot;</span></span></code></pre></div>
+<p>The present key chooses the transport. The deserializer builds
+<code>McpServerTransportConfig::Stdio</code> when <code>command</code>
+is set, <code>StreamableHttp</code> when <code>url</code> is set, and
+fails with “invalid transport” otherwise. A field from the other
+transport fails with “{field} is not supported for {transport}”. An
+inline <code>bearer_token</code> is rejected for both, so a token
+arrives only through <code>bearer_token_env_var</code>, which names an
+environment variable. The smallest valid table is the test fixture
+<code>command = "echo"</code>.</p>
+<h3 id="filters-timeouts-and-per-tool-settings">Filters, timeouts, and
+per-tool settings</h3>
+<p><code>ToolFilter</code> in
+<code>codex-rs/codex-mcp/src/tools.rs</code> allows a tool when there is
+no <code>enabled_tools</code> list or the tool is on it, and when it is
+not on <code>disabled_tools</code>. Two timeouts bound a server, both
+defined in <code>codex-rs/codex-mcp/src/rmcp_client.rs</code>.
+<code>startup_timeout_sec</code> covers the handshake and first listing,
+with <code>DEFAULT_STARTUP_TIMEOUT</code> at 30 seconds.
+<code>tool_timeout_sec</code> bounds each call, with
+<code>DEFAULT_TOOL_TIMEOUT</code> at 300 seconds. Per-tool tables hold
+<code>approval_mode</code> and <code>output_token_limit</code>; the
+second replaces the model’s default truncation policy for that tool’s
+result.</p>
+<h2 id="the-client-rmcp-client">The client:
+<code>rmcp-client</code></h2>
+<h3 id="two-transports">Two transports</h3>
+<p><code>RmcpClient</code> in
+<code>codex-rs/rmcp-client/src/rmcp_client.rs</code> wraps the
+<code>rmcp</code> library; configured servers use its stdio and
+streamable HTTP constructors.</p>
+<p>For stdio, a launcher decides where the process runs. The module
+comment in
+<code>codex-rs/rmcp-client/src/stdio_server_launcher.rs</code> names
+two: <code>LocalStdioServerLauncher</code> starts the command as a child
+of the orchestrator, and <code>ExecutorStdioServerLauncher</code> starts
+it through the executor process API. Both return the same
+<code>StdioServerTransport</code>, so the client never knows where the
+process lives. This strategy pattern lets a remote executor host a
+server without a second client. One JSON-RPC line is capped at 8 MiB
+(<code>MAX_MCP_STDIO_LINE_BYTES</code>), and a stopping server’s process
+group gets 2 seconds of grace after SIGTERM.</p>
+<p>Streamable HTTP retries the initialization handshake, not tool calls.
+<code>STREAMABLE_HTTP_RETRY_DELAYS_MS</code> is
+<code>[250, 1_000]</code>, so a retryable initialize error gets at most
+three attempts inside the startup timeout.
+<code>McpProtocolMode::Legacy</code>, the default, prefers MCP
+2025-06-18, and <code>Config::mcp_protocol_mode</code> selects the
+2026-07-28 revision only when the <code>mcp_2026_07_28</code> feature is
+on.</p>
+<h3 id="oauth-login-and-token-storage">OAuth login and token
+storage</h3>
+<p>The <code>auth</code> key selects one of three flows for an HTTP
+server. The default, <code>oauth</code>, uses stored OAuth credentials.
+<code>chatgpt</code> uses the ChatGPT session for servers on the trusted
+first-party origin. <code>ema_auth</code> exchanges an enterprise
+identity provider token and, per its doc comment, permits no
+fallback.</p>
+<p><code>codex-rs/rmcp-client/src/oauth.rs</code> stores MCP OAuth
+tokens in the operating system keyring under “Codex MCP Credentials”
+(<code>KEYRING_SERVICE</code>): the macOS Keychain, the Windows
+Credential Manager, or the Secret Service and keyutils on Linux. When
+the keyring is absent or fails, tokens go to
+<code>CODEX_HOME/.credentials.json</code>. The
+<code>mcp_oauth_credentials_store</code> setting picks <code>auto</code>
+(default), <code>file</code>, or <code>keyring</code>; under
+<code>auto</code> a client keeps the store it first resolved, so a
+refresh cannot switch to a stale copy. Tokens refresh 30 seconds before
+expiry (<code>REFRESH_SKEW_MILLIS</code>), and an interactive login
+waits up to 300 seconds.</p>
+<h2 id="the-connection-manager-codex-mcp">The connection manager:
+<code>codex-mcp</code></h2>
+<h3 id="startup-and-readiness">Startup and readiness</h3>
+<p>At session start, <code>Session::install_initial_mcp_runtime</code>
+in <code>codex-rs/core/src/session/mcp_runtime.rs</code> publishes an
+MCP runtime and calls <code>validate_required_servers</code>.
+<code>McpConnectionSet::new</code> creates one managed client per
+enabled server. Each client’s startup is a shared future, so the first
+caller waits and later callers reuse the result.</p>
+<p>A server with <code>required = true</code> blocks session start.
+<code>validate_required_servers</code> in
+<code>codex-rs/codex-mcp/src/connection_manager/required.rs</code> waits
+for each one and fails the session with “required MCP servers failed to
+initialize: …”. The exception is
+<code>startup_readiness = "catalog"</code>, where a valid cached catalog
+satisfies readiness while the live connection starts; tool calls still
+need the connection.</p>
+<p>An optional server never blocks a turn for long.
+<code>wait_for_binding_startup</code> in
+<code>codex-rs/codex-mcp/src/connection_manager/tool_catalog.rs</code>
+gives pending optional servers a shared grace of 1 second
+(<code>DEFAULT_OPTIONAL_MCP_STARTUP_GRACE</code>). A server not ready by
+then is left out of that step’s tools, or represented by its cached
+catalog. When a startup timeout fires,
+<code>mcp_init_error_display</code> tells the user to set
+<code>startup_timeout_sec</code> under
+<code>[mcp_servers.&lt;name&gt;]</code>.</p>
+<h3 id="listing-and-caching">Listing and caching</h3>
+<p>Listing pages through <code>tools/list</code> within fixed limits in
+<code>codex-rs/codex-mcp/src/pagination.rs</code>: 100 pages, 2,048
+items (8,192 for the host-owned Apps server), a 64 KiB cursor, and 30
+seconds. Each listed tool becomes a <code>ToolInfo</code>, with the
+server’s <code>instructions</code> as its namespace description.</p>
+<p>A process-wide least recently used (LRU) cache,
+<code>McpToolCatalogCache</code>, keeps reusable catalogs: 32 entries,
+valid for 30 minutes each. The stable feature
+<code>mcp_lazy_stdio_startup</code> uses a warm catalog to defer
+optional stdio servers in regular chats. Then
+<code>append_mcp_tools</code> in
+<code>codex-rs/core/src/mcp_tool_exposure.rs</code> registers the tools
+as <code>ToolExposure::Deferred</code> when the model supports tool
+search (<code>model_info.supports_search_tool</code>) and as
+<code>Direct</code> otherwise. Deferred tools stay out of the prompt
+until the model finds them through tool search (see <a
+href="ch09-tool-system.html">Chapter 9</a>). Tools from agent plugins
+get a byte budget, 8,000 bytes per spec and 64,000 in total, and
+overflow is registered <code>Hidden</code>.</p>
+<h2 id="naming-tools-for-the-model">Naming tools for the model</h2>
+<p>Raw MCP names cannot go to the model as they are. Two servers can
+both export <code>search</code>, names can hold characters the Responses
+API rejects, and long names can exceed its limit. <code>ToolInfo</code>
+therefore keeps two names: <code>tool.name</code>, sent back to the
+server in <code>tools/call</code>, and the model-facing pair
+<code>callable_namespace</code> and <code>callable_name</code>.
+<code>normalize_tools_for_model_with_prefix</code> in
+<code>codex-rs/codex-mcp/src/tools.rs</code> computes the pair:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="N = \mathtt{mcp\_\_}\,\sigma(s), \qquad M = \sigma(t), \qquad J = N \,\Vert\, \mathtt{\_\_} \,\Vert\, M, \qquad |J| \le 128 \tag{17.1}" style="vertical-align: -0.566ex; min-width: 80.059ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="2.262ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -750)"><g><g transform="translate(3356,0) translate(-3356,0)"><g transform="translate(0 750) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="14337.1 -750 1 1000"><g transform="matrix(1 0 0 -1 0 0)"><g><g><g><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g><g transform="translate(1158.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2214.6,0)"><g><path d="M460 68L460 301C460 322 456 346 449 375C438 416 411 437 368 437C328 437 296 421 272 390C255 421 230 437 196 437C166 437 139 426 114 405C110 424 97 431 72 431L40 431C11 431-4 420-4 398C-4 366 18 363 52 363L52 68C17 68-4 66-4 33C-4 11 11 0 40 0L127 0C156 0 171 11 171 33C171 65 149 68 115 68L115 240C115 299 140 369 192 369C213 369 224 344 224 293L224 68C198 67 181 58 181 33C181 11 196 0 225 0L299 0C329 0 344 11 344 33C344 64 321 68 288 68L288 240C288 299 313 369 364 369C386 369 397 344 397 293L397 68C370 67 353 58 353 33C353 11 368 0 398 0L472 0C501 0 516 11 516 33C516 65 494 68 460 68Z"></path><path d="M148 216C148 246 158 278 178 311C202 352 244 372 304 372C341 372 359 370 359 367C360 332 375 315 406 315C434 315 454 336 454 364C454 415 404 440 304 440C223 440 163 413 124 360C90 314 73 266 73 216C73 154 94 101 136 58C178 15 231-6 293-6C358-6 404 11 432 46C455 74 466 96 466 111C466 132 453 142 428 142C409 142 397 134 392 118C374 81 343 62 298 62C214 62 148 132 148 216Z" transform="translate(525,0)"></path><path d="M128 431L56 431C27 431 12 419 12 396C12 374 26 363 55 363L96 363L96-154L56-154C27-154 12-165 12-188C12-211 26-222 55-222L212-222C241-222 255-211 255-188C255-165 240-154 211-154L171-154L171 36C203 6 240-9 281-9C340-9 390 13 429 58C468 103 488 155 488 215C488 273 470 324 435 367C397 414 349 437 292 437C246 437 206 422 171 393C170 423 161 431 128 431M412 215C412 136 356 60 279 60C217 60 171 125 171 190L171 262C171 319 229 369 286 369C361 369 412 293 412 215Z" transform="translate(1050,0)"></path></g><g transform="translate(1575,0)"><path d="M418-167C451-167 468-155 468-132C468-109 451-97 418-97L106-97C73-97 56-109 56-132C56-155 73-167 106-167Z"></path></g><g transform="translate(2100,0)"><path d="M418-167C451-167 468-155 468-132C468-109 451-97 418-97L106-97C73-97 56-109 56-132C56-155 73-167 106-167Z"></path></g></g><g transform="translate(4839.6,0)"></g><g transform="translate(5006.6,0)"><path d="M525 431L300 431C252 431 207 416 166 385C102 336 38 250 38 148C38 58 100-11 190-11C257-11 317 18 368 76C417 132 441 194 441 263C441 304 432 338 414 366L515 366C550 366 567 378 567 403C567 426 550 431 525 431M107 121C107 180 121 234 150 282C184 338 228 366 283 366C341 366 370 336 370 275C370 250 365 221 355 187C335 116 302 66 256 39C233 25 211 18 191 18C136 18 107 63 107 121Z"></path></g><g transform="translate(5577.6,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(5966.6,0)"><path d="M420 354C420 411 362 442 300 442C237 442 192 423 165 385C142 352 130 322 130 295C130 242 165 208 234 193C263 188 285 181 302 173C323 164 333 147 333 123C333 105 325 85 308 62C287 33 250 18 197 18C143 18 108 33 92 62C124 61 151 87 151 119C151 144 138 157 111 157C75 157 52 124 52 88C52 22 124-11 196-11C271-11 325 11 357 56C384 93 397 126 397 156C397 199 376 231 335 252C304 263 280 270 265 273C230 282 194 285 194 328C194 381 244 413 300 413C342 413 369 400 382 375C360 371 337 352 337 327C337 306 348 295 371 295C402 295 420 323 420 354Z"></path></g><g transform="translate(6435.6,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g><g transform="translate(6824.6,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(7102.6,0)"></g><g transform="translate(9269.2,0)"><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(10591,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(11646.8,0)"><path d="M525 431L300 431C252 431 207 416 166 385C102 336 38 250 38 148C38 58 100-11 190-11C257-11 317 18 368 76C417 132 441 194 441 263C441 304 432 338 414 366L515 366C550 366 567 378 567 403C567 426 550 431 525 431M107 121C107 180 121 234 150 282C184 338 228 366 283 366C341 366 370 336 370 275C370 250 365 221 355 187C335 116 302 66 256 39C233 25 211 18 191 18C136 18 107 63 107 121Z"></path></g><g transform="translate(12217.8,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(12606.8,0)"><path d="M330 419C330 428 320 433 299 433L218 433C244 537 257 591 257 595C257 616 246 626 225 626C202 626 188 613 182 587L145 433L56 433C34 433 23 432 23 411C23 400 33 395 54 395L135 395C86 200 62 97 62 84C62 28 100-11 156-11C194-11 227 6 256 41C280 70 297 98 308 125C312 136 314 142 314 145C314 154 309 159 299 159C291 159 285 154 281 143C247 60 206 19 157 19C140 19 131 33 131 60C131 75 133 91 137 107L208 395L297 395C323 395 330 397 330 419Z"></path></g><g transform="translate(12967.8,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g><g transform="translate(13356.8,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(13634.8,0)"></g><g transform="translate(15801.4,0)"><path d="M633 667C633 678 627 683 615 683C596 683 525 680 506 680L361 683C344 683 336 675 336 659C336 649 349 644 374 644C419 644 446 642 453 637C456 635 457 632 457 627C457 624 456 617 454 607L340 153C324 89 273 8 202 8C157 8 128 25 114 60L120 60C156 60 188 91 188 127C188 158 172 173 141 173C97 173 71 134 71 90C71 20 132-22 205-22C255-22 301-6 344 26C387 58 415 97 427 144L542 606C551 642 555 644 602 644C623 644 633 646 633 667Z"></path></g><g transform="translate(16712.2,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(17768,0)"><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g><g transform="translate(18649,0)"></g><g transform="translate(18816,0)"><path d="M264-250C279-250 287-242 287-226L287 726C287 742 279 750 264 750C249 750 241 742 241 726L241-226C241-242 249-250 264-250M134-250C149-250 157-242 157-226L157 726C157 742 149 750 134 750C119 750 111 742 111 726L111-226C111-242 119-250 134-250Z"></path></g><g transform="translate(19214,0)"></g><g transform="translate(19381,0)"><g><path d="M418-167C451-167 468-155 468-132C468-109 451-97 418-97L106-97C73-97 56-109 56-132C56-155 73-167 106-167Z"></path></g><g transform="translate(525,0)"><path d="M418-167C451-167 468-155 468-132C468-109 451-97 418-97L106-97C73-97 56-109 56-132C56-155 73-167 106-167Z"></path></g></g><g transform="translate(20431,0)"></g><g transform="translate(20598,0)"><path d="M264-250C279-250 287-242 287-226L287 726C287 742 279 750 264 750C249 750 241 742 241 726L241-226C241-242 249-250 264-250M134-250C149-250 157-242 157-226L157 726C157 742 149 750 134 750C119 750 111 742 111 726L111-226C111-242 119-250 134-250Z"></path></g><g transform="translate(20996,0)"></g><g transform="translate(21163,0)"><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(22207,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(22485,0)"></g><g transform="translate(24651.7,0)"><path d="M139-250C152-250 159-242 159-226L159 726C159 742 152 750 139 750C126 750 119 742 119 726L119-226C119-242 126-250 139-250Z"></path></g><g transform="translate(24929.7,0)"><path d="M633 667C633 678 627 683 615 683C596 683 525 680 506 680L361 683C344 683 336 675 336 659C336 649 349 644 374 644C419 644 446 642 453 637C456 635 457 632 457 627C457 624 456 617 454 607L340 153C324 89 273 8 202 8C157 8 128 25 114 60L120 60C156 60 188 91 188 127C188 158 172 173 141 173C97 173 71 134 71 90C71 20 132-22 205-22C255-22 301-6 344 26C387 58 415 97 427 144L542 606C551 642 555 644 602 644C623 644 633 646 633 667Z"></path></g><g transform="translate(25562.7,0)"><path d="M139-250C152-250 159-242 159-226L159 726C159 742 152 750 139 750C126 750 119 742 119 726L119-226C119-242 126-250 139-250Z"></path></g><g transform="translate(26118.4,0)"><path d="M668 38C686 29 703 44 703 60C703 69 698 76 689 80L155 333L689 586C698 590 703 597 703 606C703 623 695 631 679 631C675 631 671 630 668 629L94 357C84 352 79 344 79 333C79 322 84 315 94 310M678-72L100-72C84-72 76-80 76-95C76-111 84-119 100-119L678-119C694-119 702-111 702-95C702-83 691-72 678-72Z"></path></g><g transform="translate(27174.2,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(500,0)"></path><path d="M250 666C201 666 158 650 122 618C86 586 68 546 68 497C68 456 83 419 113 386C120 378 142 361 179 335C88 288 42 227 42 153C42 100 64 57 107 24C147-7 194-22 249-22C305-22 354-4 395 32C436 68 457 115 457 170C457 216 441 257 408 294C396 307 365 330 316 361C393 402 431 454 431 515C431 606 344 666 250 666M379 515C379 463 348 418 286 381L167 459C136 479 120 505 120 536C120 596 185 633 249 633C318 633 379 584 379 515M250 14C168 14 99 73 99 153C99 220 136 274 210 315L328 240C376 209 400 174 400 134C400 62 325 14 250 14Z" transform="translate(1000,0)"></path></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2556 -750 1 1000"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:17.1"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M475 604C482 613 485 626 485 644L243 644C174 644 135 648 128 657C125 660 122 667 120 676L89 676L55 464L88 464C98 520 106 550 112 555C115 558 146 560 205 560L401 560L295 410C214 295 174 171 174 36C174-3 190-22 223-22C256-22 272-3 272 36L272 87C272 239 296 349 343 416Z" transform="translate(500,0)"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(1000,0)"></path><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z" transform="translate(1278,0)"></path></g><g transform="translate(2167,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="s" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.061ex" height="1.025ex" role="img" focusable="false" viewBox="0 -442 469 453"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M420 354C420 411 362 442 300 442C237 442 192 423 165 385C142 352 130 322 130 295C130 242 165 208 234 193C263 188 285 181 302 173C323 164 333 147 333 123C333 105 325 85 308 62C287 33 250 18 197 18C143 18 108 33 92 62C124 61 151 87 151 119C151 144 138 157 111 157C75 157 52 124 52 88C52 22 124-11 196-11C271-11 325 11 357 56C384 93 397 126 397 156C397 199 376 231 335 252C304 263 280 270 265 273C230 282 194 285 194 328C194 381 244 413 300 413C342 413 369 400 382 375C360 371 337 352 337 327C337 306 348 295 371 295C402 295 420 323 420 354Z"></path></g></g></g></svg></span>
+is the configured server name,
+<span class="math inline"><svg aria-label="t" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="0.817ex" height="1.441ex" role="img" focusable="false" viewBox="0 -626 361 637"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M330 419C330 428 320 433 299 433L218 433C244 537 257 591 257 595C257 616 246 626 225 626C202 626 188 613 182 587L145 433L56 433C34 433 23 432 23 411C23 400 33 395 54 395L135 395C86 200 62 97 62 84C62 28 100-11 156-11C194-11 227 6 256 41C280 70 297 98 308 125C312 136 314 142 314 145C314 154 309 159 299 159C291 159 285 154 281 143C247 60 206 19 157 19C140 19 131 33 131 60C131 75 133 91 137 107L208 395L297 395C323 395 330 397 330 419Z"></path></g></g></g></svg></span>
+is the raw tool name,
+<span class="math inline"><svg aria-label="\sigma" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.292ex" height="1ex" role="img" focusable="false" viewBox="0 -431 571 442"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M525 431L300 431C252 431 207 416 166 385C102 336 38 250 38 148C38 58 100-11 190-11C257-11 317 18 368 76C417 132 441 194 441 263C441 304 432 338 414 366L515 366C550 366 567 378 567 403C567 426 550 431 525 431M107 121C107 180 121 234 150 282C184 338 228 366 283 366C341 366 370 336 370 275C370 250 365 221 355 187C335 116 302 66 256 39C233 25 211 18 191 18C136 18 107 63 107 121Z"></path></g></g></g></svg></span>
+replaces every character outside <code>[A-Za-z0-9_]</code> with
+<code>_</code> (<code>sanitize_responses_api_tool_name</code>),
+<span class="math inline"><svg aria-label="\Vert" style="vertical-align: -0.566ex;" xmlns="http://www.w3.org/2000/svg" width="0.9ex" height="2.262ex" role="img" focusable="false" viewBox="0 -750 398 1000"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M264-250C279-250 287-242 287-226L287 726C287 742 279 750 264 750C249 750 241 742 241 726L241-226C241-242 249-250 264-250M134-250C149-250 157-242 157-226L157 726C157 742 149 750 134 750C119 750 111 742 111 726L111-226C111-242 119-250 134-250Z"></path></g></g></g></svg></span>
+is concatenation,
+<span class="math inline"><svg aria-label="N" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="1.993ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 881 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g></g></g></svg></span>
+is the namespace,
+<span class="math inline"><svg aria-label="M" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="2.362ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 1044 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g></g></g></svg></span>
+is the tool name, and
+<span class="math inline"><svg aria-label="J" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="1.432ex" height="1.595ex" role="img" focusable="false" viewBox="0 -683 633 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M633 667C633 678 627 683 615 683C596 683 525 680 506 680L361 683C344 683 336 675 336 659C336 649 349 644 374 644C419 644 446 642 453 637C456 635 457 632 457 627C457 624 456 617 454 607L340 153C324 89 273 8 202 8C157 8 128 25 114 60L120 60C156 60 188 91 188 127C188 158 172 173 141 173C97 173 71 134 71 90C71 20 132-22 205-22C255-22 301-6 344 26C387 58 415 97 427 144L542 606C551 642 555 644 602 644C623 644 633 646 633 667Z"></path></g></g></g></svg></span>
+is the joined name that logs and hooks see. The <code>mcp__</code>
+prefix is skipped when
+<span class="math inline"><svg aria-label="\sigma(s)" style="vertical-align: -0.561ex;" xmlns="http://www.w3.org/2000/svg" width="4.113ex" height="2.253ex" role="img" focusable="false" viewBox="0 -748 1818 996"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M525 431L300 431C252 431 207 416 166 385C102 336 38 250 38 148C38 58 100-11 190-11C257-11 317 18 368 76C417 132 441 194 441 263C441 304 432 338 414 366L515 366C550 366 567 378 567 403C567 426 550 431 525 431M107 121C107 180 121 234 150 282C184 338 228 366 283 366C341 366 370 336 370 275C370 250 365 221 355 187C335 116 302 66 256 39C233 25 211 18 191 18C136 18 107 63 107 121Z"></path></g><g transform="translate(571,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(960,0)"><path d="M420 354C420 411 362 442 300 442C237 442 192 423 165 385C142 352 130 322 130 295C130 242 165 208 234 193C263 188 285 181 302 173C323 164 333 147 333 123C333 105 325 85 308 62C287 33 250 18 197 18C143 18 108 33 92 62C124 61 151 87 151 119C151 144 138 157 111 157C75 157 52 124 52 88C52 22 124-11 196-11C271-11 325 11 357 56C384 93 397 126 397 156C397 199 376 231 335 252C304 263 280 270 265 273C230 282 194 285 194 328C194 381 244 413 300 413C342 413 369 400 382 375C360 371 337 352 337 327C337 306 348 295 371 295C402 295 420 323 420 354Z"></path></g><g transform="translate(1429,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>
+already starts with it, or when the under-development feature
+<code>non_prefixed_mcp_tool_names</code> is on (for every server, or
+only for the servers its <code>server_names</code> list names).</p>
+<p>Collisions get a suffix
+<span class="math inline"><svg aria-label="h(x)" style="vertical-align: -0.561ex;" xmlns="http://www.w3.org/2000/svg" width="4.357ex" height="2.253ex" role="img" focusable="false" viewBox="0 -748 1926 996"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M512 138C489 59 457 19 415 19C402 19 395 28 395 47C395 62 401 85 413 116C453 223 473 296 473 335C473 406 427 445 356 445C303 445 257 423 218 380L291 679C289 688 287 694 274 694C241 694 168 685 155 684C140 682 132 675 132 660C132 650 141 645 159 645C180 645 203 646 205 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C107-11 121-1 128 18L168 182C180 231 189 268 196 293C199 300 207 314 220 334C256 388 300 415 353 415C386 415 402 393 402 350C402 309 382 236 342 130C333 107 329 89 329 74C329 26 365-11 413-11C457-11 492 14 517 65C536 105 546 132 546 145C546 154 541 159 530 159C527 159 512 150 512 138Z"></path></g><g transform="translate(576,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(965,0)"><path d="M527 373C527 419 482 442 432 442C389 442 355 419 329 373C308 419 273 442 222 442C173 442 133 419 101 374C74 335 60 306 60 287C60 278 65 273 75 273C84 273 90 278 92 287C111 345 153 413 220 413C253 413 269 392 269 351C269 330 251 252 216 118C199 51 169 18 126 18C112 18 99 21 88 26C114 36 127 54 127 80C127 106 114 119 87 119C54 119 29 91 29 58C29 12 76-11 125-11C167-11 201 12 228 58C247 12 283-11 335-11C383-11 423 12 455 57C482 96 496 125 496 144C496 153 491 158 481 158C472 158 467 153 464 144C447 87 402 18 337 18C304 18 287 38 287 79C287 92 292 120 303 165L337 300C356 375 387 413 431 413C445 413 458 410 469 405C442 396 429 378 429 351C429 325 443 312 470 312C502 312 527 341 527 373Z"></path></g><g transform="translate(1537,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>:
+an underscore plus the first 12 hex digits of the Secure Hash Algorithm
+1 (SHA-1) digest of
+<span class="math inline"><svg aria-label="x" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.294ex" height="1.025ex" role="img" focusable="false" viewBox="0 -442 572 453"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M527 373C527 419 482 442 432 442C389 442 355 419 329 373C308 419 273 442 222 442C173 442 133 419 101 374C74 335 60 306 60 287C60 278 65 273 75 273C84 273 90 278 92 287C111 345 153 413 220 413C253 413 269 392 269 351C269 330 251 252 216 118C199 51 169 18 126 18C112 18 99 21 88 26C114 36 127 54 127 80C127 106 114 119 87 119C54 119 29 91 29 58C29 12 76-11 125-11C167-11 201 12 228 58C247 12 283-11 335-11C383-11 423 12 455 57C482 96 496 125 496 144C496 153 491 158 481 158C472 158 467 153 464 144C447 87 402 18 337 18C304 18 287 38 287 79C287 92 292 120 303 165L337 300C356 375 387 413 431 413C445 413 458 410 469 405C442 396 429 378 429 351C429 325 443 312 470 312C502 312 527 341 527 373Z"></path></g></g></g></svg></span>.
+If two different raw namespaces sanitize to the same
+<span class="math inline"><svg aria-label="N" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="1.993ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 881 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g></g></g></svg></span>,
+each
+<span class="math inline"><svg aria-label="N" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="1.993ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 881 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g></g></g></svg></span>
+gets
+<span class="math inline"><svg aria-label="h" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.303ex" height="1.595ex" role="img" focusable="false" viewBox="0 -694 576 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M512 138C489 59 457 19 415 19C402 19 395 28 395 47C395 62 401 85 413 116C453 223 473 296 473 335C473 406 427 445 356 445C303 445 257 423 218 380L291 679C289 688 287 694 274 694C241 694 168 685 155 684C140 682 132 675 132 660C132 650 141 645 159 645C180 645 203 646 205 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C107-11 121-1 128 18L168 182C180 231 189 268 196 293C199 300 207 314 220 334C256 388 300 415 353 415C386 415 402 393 402 350C402 309 382 236 342 130C333 107 329 89 329 74C329 26 365-11 413-11C457-11 492 14 517 65C536 105 546 132 546 145C546 154 541 159 530 159C527 159 512 150 512 138Z"></path></g></g></g></svg></span>
+of its raw namespace identity. If two raw tools still share
+<span class="math inline"><svg aria-label="(N, M)" style="vertical-align: -0.561ex;" xmlns="http://www.w3.org/2000/svg" width="7.121ex" height="2.253ex" role="img" focusable="false" viewBox="0 -748 3147.7 996"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g><g transform="translate(1270,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(1714.7,0)"><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(2758.7,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>,
+each
+<span class="math inline"><svg aria-label="M" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="2.362ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 1044 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g></g></g></svg></span>
+gets
+<span class="math inline"><svg aria-label="h" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.303ex" height="1.595ex" role="img" focusable="false" viewBox="0 -694 576 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M512 138C489 59 457 19 415 19C402 19 395 28 395 47C395 62 401 85 413 116C453 223 473 296 473 335C473 406 427 445 356 445C303 445 257 423 218 380L291 679C289 688 287 694 274 694C241 694 168 685 155 684C140 682 132 675 132 660C132 650 141 645 159 645C180 645 203 646 205 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C107-11 121-1 128 18L168 182C180 231 189 268 196 293C199 300 207 314 220 334C256 388 300 415 353 415C386 415 402 393 402 350C402 309 382 236 342 130C333 107 329 89 329 74C329 26 365-11 413-11C457-11 492 14 517 65C536 105 546 132 546 145C546 154 541 159 530 159C527 159 512 150 512 138Z"></path></g></g></g></svg></span>
+of its raw tool identity, which joins server, namespace, connector,
+callable name, and raw tool name with NUL separators. Finally
+<code>unique_callable_parts</code> checks that
+<span class="math inline"><svg aria-label="J" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="1.432ex" height="1.595ex" role="img" focusable="false" viewBox="0 -683 633 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M633 667C633 678 627 683 615 683C596 683 525 680 506 680L361 683C344 683 336 675 336 659C336 649 349 644 374 644C419 644 446 642 453 637C456 635 457 632 457 627C457 624 456 617 454 607L340 153C324 89 273 8 202 8C157 8 128 25 114 60L120 60C156 60 188 91 188 127C188 158 172 173 141 173C97 173 71 134 71 90C71 20 132-22 205-22C255-22 301-6 344 26C387 58 415 97 427 144L542 606C551 642 555 644 602 644C623 644 633 646 633 667Z"></path></g></g></g></svg></span>
+fits and is unique; a name that fails is shortened:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="M' = \operatorname{prefix}\big(M,\ 128 - |N| - 2 - 13\big) \,\Vert\, h(x) \tag{17.2}" style="vertical-align: -1.068ex; min-width: 58.402ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="3.267ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -972)"><g><g transform="translate(3356,0) translate(-3356,0)"><g transform="translate(0 972) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="9550.9 -972 1 1444"><g transform="matrix(1 0 0 -1 0 0)"><g><g><g><g><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(1130.7,413) scale(0.707)"><path d="M284 549C259 549 242 539 233 518L65 96L110 96L332 463C337 472 340 482 340 493C340 523 314 549 284 549Z"></path></g></g><g transform="translate(1746.3,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2802,0)"><path d="M298-13C360-13 413 9 456 54C499 99 521 152 521 215C521 276 501 328 462 372C421 419 371 442 311 442C260 442 216 422 178 383L178 442L28 431L28 393C65 393 87 391 94 386C101 381 105 368 105 347L105-115C105-134 101-146 94-150C87-154 65-155 28-155L28-194L142-191L257-194L257-155C220-155 199-154 192-150C185-146 181-134 181-115L181 44C203 13 246-13 298-13M304 409C345 409 377 386 402 340C421 301 431 260 431 215C431 168 420 125 398 86C372 39 337 16 294 16C252 16 219 36 194 75C185 88 181 101 181 114L181 333C210 384 251 409 304 409Z"></path><path d="M364 378C364 417 327 442 288 442C237 442 198 412 172 351L172 442L28 431L28 393C63 393 84 390 92 384C100 378 104 365 104 342L104 79C104 60 101 48 94 44C87 40 65 38 28 38L28 0L143 3C185 4 228 3 271 0L271 38L247 38C214 38 193 41 186 46C179 51 176 63 176 81L176 232C176 275 184 314 199 347C219 390 248 412 287 413C277 403 272 391 272 377C272 346 287 331 318 331C345 331 364 352 364 378Z" transform="translate(556,0)"></path><path d="M415 251C415 366 348 448 236 448C176 448 126 425 85 378C47 334 28 281 28 220C28 157 49 104 91 58C133 12 185-11 247-11C304-11 348 9 378 48C403 81 415 105 415 121C415 131 409 136 398 136C390 136 385 131 382 120C360 54 317 21 253 21C208 21 173 42 146 85C127 116 118 163 117 227L387 227C409 227 415 229 415 251M326 349C337 316 342 284 342 255L118 255C121 321 138 366 168 389C193 409 215 419 236 419C281 419 311 396 326 349Z" transform="translate(948,0)"></path><path d="M265 705C176 705 110 633 110 544L110 434L33 434L33 396L110 396L110 79C110 60 107 48 100 44C93 40 71 39 34 39L34 0L149 3C191 4 234 3 277 0L277 39L253 39C220 39 199 41 192 46C185 51 182 63 182 81L182 396L294 396L294 434L179 434L179 545C179 605 210 675 265 675C273 675 280 674 287 672C272 664 264 650 264 631C264 600 279 584 310 584C341 584 357 600 357 632C357 677 310 705 265 705Z" transform="translate(1392,0)"></path><path d="M194 601C194 631 169 657 139 657C109 657 83 631 83 601C83 571 108 544 138 544C169 544 194 570 194 601M143 3L247 0L247 39C214 39 194 41 188 45C182 49 180 60 180 78L180 445L37 433L37 395C70 395 91 392 98 387C105 382 108 368 108 345L108 79C108 60 105 48 98 44C91 40 69 39 33 39L33 0Z" transform="translate(1698,0)"></path><path d="M418 3C441 4 474 3 516 0L516 38C463 38 443 39 422 67L292 235C335 288 364 324 380 343C408 375 447 392 498 393L498 431C470 429 442 428 414 428C377 428 344 429 315 431L315 393C334 391 344 382 344 366C344 357 339 346 330 334L272 262L198 357C193 364 190 369 190 372C190 385 202 392 225 393L225 431L114 428C88 427 56 428 17 431L17 393C53 393 76 390 86 385C96 380 112 363 134 334L229 210C180 147 150 109 139 96C107 57 65 38 12 38L12 0C49 3 77 4 98 3L195 0L195 38C176 41 167 50 167 65C167 69 168 74 170 79C176 92 203 126 251 183L323 89C334 75 340 65 343 59C343 46 331 39 307 38L307 0Z" transform="translate(1976,0)"></path></g><g transform="translate(5306,0)"></g><g transform="translate(5472.7,0)"><g><path d="M444-472C455-472 461-466 461-455C461-449 459-445 454-442C382-387 325-294 282-164C245-53 226 57 226 164L226 336C226 443 245 552 282 664C325 793 382 886 454 942C459 945 461 949 461 955C461 966 455 972 444 972C440 972 437 971 434 968C353 905 285 809 232 681C181 560 156 445 156 336L156 164C156 55 181-60 232-181C285-310 353-405 434-468C437-471 440-472 444-472Z"></path></g></g><g transform="translate(5995.7,0)"><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(7039.7,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(7484.4,0)"></g><g transform="translate(7816.4,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(500,0)"></path><path d="M250 666C201 666 158 650 122 618C86 586 68 546 68 497C68 456 83 419 113 386C120 378 142 361 179 335C88 288 42 227 42 153C42 100 64 57 107 24C147-7 194-22 249-22C305-22 354-4 395 32C436 68 457 115 457 170C457 216 441 257 408 294C396 307 365 330 316 361C393 402 431 454 431 515C431 606 344 666 250 666M379 515C379 463 348 418 286 381L167 459C136 479 120 505 120 536C120 596 185 633 249 633C318 633 379 584 379 515M250 14C168 14 99 73 99 153C99 220 136 274 210 315L328 240C376 209 400 174 400 134C400 62 325 14 250 14Z" transform="translate(1000,0)"></path></g><g transform="translate(9538.6,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(10538.8,0)"><path d="M139-250C152-250 159-242 159-226L159 726C159 742 152 750 139 750C126 750 119 742 119 726L119-226C119-242 126-250 139-250Z"></path></g><g transform="translate(10816.8,0)"><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g><g transform="translate(11697.8,0)"><path d="M139-250C152-250 159-242 159-226L159 726C159 742 152 750 139 750C126 750 119 742 119 726L119-226C119-242 126-250 139-250Z"></path></g><g transform="translate(12198,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(13198.3,0)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path></g><g transform="translate(13920.5,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(14920.7,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z" transform="translate(500,0)"></path></g><g transform="translate(15920.7,0)"><g><path d="M89-468C170-405 238-310 291-181C342-60 367 55 367 164L367 336C367 445 342 560 291 681C238 810 170 905 89 968C85 971 82 972 79 972C68 972 62 966 62 955C62 950 64 945 68 942C140 887 198 795 241 664C278 552 297 443 297 336L297 164C297 57 278-52 241-164C198-295 140-387 68-442C64-445 62-450 62-455C62-466 68-472 79-472C82-472 86-471 89-468Z"></path></g></g><g transform="translate(16443.7,0)"></g><g transform="translate(16610.7,0)"><path d="M264-250C279-250 287-242 287-226L287 726C287 742 279 750 264 750C249 750 241 742 241 726L241-226C241-242 249-250 264-250M134-250C149-250 157-242 157-226L157 726C157 742 149 750 134 750C119 750 111 742 111 726L111-226C111-242 119-250 134-250Z"></path></g><g transform="translate(17008.7,0)"></g><g transform="translate(17175.7,0)"><path d="M512 138C489 59 457 19 415 19C402 19 395 28 395 47C395 62 401 85 413 116C453 223 473 296 473 335C473 406 427 445 356 445C303 445 257 423 218 380L291 679C289 688 287 694 274 694C241 694 168 685 155 684C140 682 132 675 132 660C132 650 141 645 159 645C180 645 203 646 205 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C107-11 121-1 128 18L168 182C180 231 189 268 196 293C199 300 207 314 220 334C256 388 300 415 353 415C386 415 402 393 402 350C402 309 382 236 342 130C333 107 329 89 329 74C329 26 365-11 413-11C457-11 492 14 517 65C536 105 546 132 546 145C546 154 541 159 530 159C527 159 512 150 512 138Z"></path></g><g transform="translate(17751.7,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(18140.7,0)"><path d="M527 373C527 419 482 442 432 442C389 442 355 419 329 373C308 419 273 442 222 442C173 442 133 419 101 374C74 335 60 306 60 287C60 278 65 273 75 273C84 273 90 278 92 287C111 345 153 413 220 413C253 413 269 392 269 351C269 330 251 252 216 118C199 51 169 18 126 18C112 18 99 21 88 26C114 36 127 54 127 80C127 106 114 119 87 119C54 119 29 91 29 58C29 12 76-11 125-11C167-11 201 12 228 58C247 12 283-11 335-11C383-11 423 12 455 57C482 96 496 125 496 144C496 153 491 158 481 158C472 158 467 153 464 144C447 87 402 18 337 18C304 18 287 38 287 79C287 92 292 120 303 165L337 300C356 375 387 413 431 413C445 413 458 410 469 405C442 396 429 378 429 351C429 325 443 312 470 312C502 312 527 341 527 373Z"></path></g><g transform="translate(18712.7,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2556 -972 1 1444"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:17.2"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M475 604C482 613 485 626 485 644L243 644C174 644 135 648 128 657C125 660 122 667 120 676L89 676L55 464L88 464C98 520 106 550 112 555C115 558 146 560 205 560L401 560L295 410C214 295 174 171 174 36C174-3 190-22 223-22C256-22 272-3 272 36L272 87C272 239 296 349 343 416Z" transform="translate(500,0)"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(1000,0)"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(1278,0)"></path></g><g transform="translate(2167,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="M'" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="3.322ex" height="1.7ex" role="img" focusable="false" viewBox="0 -751.2 1468.5 751.2"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(1130.7,363) scale(0.707)"><path d="M284 549C259 549 242 539 233 518L65 96L110 96L332 463C337 472 340 482 340 493C340 523 314 549 284 549Z"></path></g></g></g></g></svg></span>
+is the new tool name, 2 is the length of <code>__</code>, and 13 is the
+length of
+<span class="math inline"><svg aria-label="h(x)" style="vertical-align: -0.561ex;" xmlns="http://www.w3.org/2000/svg" width="4.357ex" height="2.253ex" role="img" focusable="false" viewBox="0 -748 1926 996"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M512 138C489 59 457 19 415 19C402 19 395 28 395 47C395 62 401 85 413 116C453 223 473 296 473 335C473 406 427 445 356 445C303 445 257 423 218 380L291 679C289 688 287 694 274 694C241 694 168 685 155 684C140 682 132 675 132 660C132 650 141 645 159 645C180 645 203 646 205 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C107-11 121-1 128 18L168 182C180 231 189 268 196 293C199 300 207 314 220 334C256 388 300 415 353 415C386 415 402 393 402 350C402 309 382 236 342 130C333 107 329 89 329 74C329 26 365-11 413-11C457-11 492 14 517 65C536 105 546 132 546 145C546 154 541 159 530 159C527 159 512 150 512 138Z"></path></g><g transform="translate(576,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(965,0)"><path d="M527 373C527 419 482 442 432 442C389 442 355 419 329 373C308 419 273 442 222 442C173 442 133 419 101 374C74 335 60 306 60 287C60 278 65 273 75 273C84 273 90 278 92 287C111 345 153 413 220 413C253 413 269 392 269 351C269 330 251 252 216 118C199 51 169 18 126 18C112 18 99 21 88 26C114 36 127 54 127 80C127 106 114 119 87 119C54 119 29 91 29 58C29 12 76-11 125-11C167-11 201 12 228 58C247 12 283-11 335-11C383-11 423 12 455 57C482 96 496 125 496 144C496 153 491 158 481 158C472 158 467 153 464 144C447 87 402 18 337 18C304 18 287 38 287 79C287 92 292 120 303 165L337 300C356 375 387 413 431 413C445 413 458 410 469 405C442 396 429 378 429 351C429 325 443 312 470 312C502 312 527 341 527 373Z"></path></g><g transform="translate(1537,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>.
+When
+<span class="math inline"><svg aria-label="N" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="1.993ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 881 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M864 683C845 683 783 680 764 680C745 680 682 683 663 683C648 683 641 675 641 659C641 650 648 645 663 644C705 644 726 631 726 605C726 599 725 592 724 585L616 157L401 662C393 681 391 683 366 683L233 683C209 683 200 681 200 659C200 649 211 644 232 644C274 644 295 643 296 640L163 110C154 71 131 49 95 42C69 39 39 43 39 15C39 5 45 0 56 0C74 0 136 3 155 3C174 3 238 0 257 0C272 0 279 8 279 24C279 33 271 38 255 39C214 40 194 53 194 78C194 83 195 90 197 100L326 611L576 21C582 7 590 0 599 0C608 0 614 8 618 24L757 574C770 625 798 643 860 644C874 645 881 653 881 669C878 678 877 683 864 683Z"></path></g></g></g></svg></span>
+alone is too long, the namespace is cut to
+<span class="math inline"><svg aria-label="128 - 13 - 2" style="vertical-align: -0.188ex;" xmlns="http://www.w3.org/2000/svg" width="12.319ex" height="1.695ex" role="img" focusable="false" viewBox="0 -666 5444.9 749"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(500,0)"></path><path d="M250 666C201 666 158 650 122 618C86 586 68 546 68 497C68 456 83 419 113 386C120 378 142 361 179 335C88 288 42 227 42 153C42 100 64 57 107 24C147-7 194-22 249-22C305-22 354-4 395 32C436 68 457 115 457 170C457 216 441 257 408 294C396 307 365 330 316 361C393 402 431 454 431 515C431 606 344 666 250 666M379 515C379 463 348 418 286 381L167 459C136 479 120 505 120 536C120 596 185 633 249 633C318 633 379 584 379 515M250 14C168 14 99 73 99 153C99 220 136 274 210 315L328 240C376 209 400 174 400 134C400 62 325 14 250 14Z" transform="translate(1000,0)"></path></g><g transform="translate(1722.2,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(2722.4,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z" transform="translate(500,0)"></path></g><g transform="translate(3944.7,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(4944.9,0)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path></g></g></g></svg></span>
+characters and
+<span class="math inline"><svg aria-label="M'" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="3.322ex" height="1.7ex" role="img" focusable="false" viewBox="0 -751.2 1468.5 751.2"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(1130.7,363) scale(0.707)"><path d="M284 549C259 549 242 539 233 518L65 96L110 96L332 463C337 472 340 482 340 493C340 523 314 549 284 549Z"></path></g></g></g></g></svg></span>
+is the suffix alone. A repeated clash rehashes with an attempt
+counter.</p>
+<p>A worked example: raw tool <code>search</code> on server
+<code>docs</code> becomes namespace <code>mcp__docs</code> and name
+<code>search</code>, and a hook matcher sees
+<code>mcp__docs__search</code>. Servers named <code>my.docs</code> and
+<code>my-docs</code> both sanitize to <code>mcp__my_docs</code>, so each
+namespace gains its own 12-digit suffix. Keeping the raw name for the
+protocol and an alias for the model is the two-names pattern; its cost
+is log names such as <code>mcp__my_docs_1a2b3c4d5e6f</code> that you map
+back by hand.</p>
+<h2 id="calling-a-tool">Calling a tool</h2>
+<p><code>McpHandler::handle_call</code> in
+<code>codex-rs/core/src/tools/handlers/mcp.rs</code> serves every MCP
+tool, and <code>handle_mcp_tool_call</code> in
+<code>codex-rs/core/src/mcp_tool_call.rs</code> does the work:</p>
+<ol type="1">
+<li><code>Session::prepare_mcp_call</code> binds the call to the current
+connection; a comment says “a later catalog refresh must not change
+eligibility.”</li>
+<li>The handler picks the truncation policy: the tool’s
+<code>output_token_limit</code> as
+<code>TruncationPolicy::Tokens</code>, or the model default.</li>
+<li><code>parse_mcp_tool_arguments</code> parses the arguments.
+Malformed JSON returns a result starting <code>err:</code> to the model
+instead of failing the turn.</li>
+<li><code>mcp_tool_approval_policy</code> resolves the approval mode. An
+Apps tool that app configuration disables is skipped with “MCP tool call
+blocked by app configuration”.</li>
+<li><code>maybe_request_mcp_tool_approval</code> decides whether to ask.
+A denial, timeout, or cancel returns an error result to the model.</li>
+<li>Core adds its own <code>SandboxState</code> to <code>_meta</code>
+when the server advertises <code>codex/sandbox-state-meta</code>. Then
+<code>PreparedMcpCall::call_with_admission</code> in
+<code>codex-rs/codex-mcp/src/binding.rs</code> sends
+<code>tools/call</code> on the bound connection. The host’s direct path,
+<code>McpConnectionSet::call_tool</code>, also strips host-owned keys
+(entitlement context and sandbox state) from caller-supplied
+<code>_meta</code>.</li>
+<li>Core emits begin and end events and returns
+<code>McpToolOutput</code>, truncated to its budget.</li>
+</ol>
+<p>The timeout in step 6 is:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="T_{\text{eff}} = \min\big(T_{\text{srv}},\ T_{\text{req}}\big), \qquad T_{\text{srv}} = \texttt{tool\_timeout\_sec} \text{ or } 300\ \text{s} \tag{17.3}" style="vertical-align: -1.068ex; min-width: 76.696ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="3.267ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -972)"><g><g transform="translate(3356,0) translate(-3356,0)"><g transform="translate(0 972) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="13593.8 -972 1 1444"><g transform="matrix(1 0 0 -1 0 0)"><g><g><g><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(617,-150) scale(0.707)"><g><path d="M415 251C415 366 348 448 236 448C176 448 126 425 85 378C47 334 28 281 28 220C28 157 49 104 91 58C133 12 185-11 247-11C304-11 348 9 378 48C403 81 415 105 415 121C415 131 409 136 398 136C390 136 385 131 382 120C360 54 317 21 253 21C208 21 173 42 146 85C127 116 118 163 117 227L387 227C409 227 415 229 415 251M326 349C337 316 342 284 342 255L118 255C121 321 138 366 168 389C193 409 215 419 236 419C281 419 311 396 326 349Z"></path><path d="M265 705C176 705 110 633 110 544L110 434L33 434L33 396L110 396L110 79C110 60 107 48 100 44C93 40 71 39 34 39L34 0L149 3C191 4 234 3 277 0L277 39L253 39C220 39 199 41 192 46C185 51 182 63 182 81L182 396L294 396L294 434L179 434L179 545C179 605 210 675 265 675C273 675 280 674 287 672C272 664 264 650 264 631C264 600 279 584 310 584C341 584 357 600 357 632C357 677 310 705 265 705Z" transform="translate(444,0)"></path><path d="M265 705C176 705 110 633 110 544L110 434L33 434L33 396L110 396L110 79C110 60 107 48 100 44C93 40 71 39 34 39L34 0L149 3C191 4 234 3 277 0L277 39L253 39C220 39 199 41 192 46C185 51 182 63 182 81L182 396L294 396L294 434L179 434L179 545C179 605 210 675 265 675C273 675 280 674 287 672C272 664 264 650 264 631C264 600 279 584 310 584C341 584 357 600 357 632C357 677 310 705 265 705Z" transform="translate(750,0)"></path></g></g></g><g transform="translate(1691.5,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2747.3,0)"><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M194 601C194 631 169 657 139 657C109 657 83 631 83 601C83 571 108 544 138 544C169 544 194 570 194 601M143 3L247 0L247 39C214 39 194 41 188 45C182 49 180 60 180 78L180 445L37 433L37 395C70 395 91 392 98 387C105 382 108 368 108 345L108 79C108 60 105 48 98 44C91 40 69 39 33 39L33 0Z" transform="translate(833,0)"></path><path d="M314 413C359 413 382 378 382 307L382 79C382 60 379 48 372 44C365 40 343 38 306 38L306 0L421 3L535 0L535 38C503 38 482 39 472 42C462 45 458 52 458 64L458 251C458 298 457 331 454 350C444 411 399 442 320 442C257 442 210 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L147 3L261 0L261 38C224 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 236 413 314 413Z" transform="translate(1111,0)"></path></g><g transform="translate(4580.9,0)"><g><path d="M444-472C455-472 461-466 461-455C461-449 459-445 454-442C382-387 325-294 282-164C245-53 226 57 226 164L226 336C226 443 245 552 282 664C325 793 382 886 454 942C459 945 461 949 461 955C461 966 455 972 444 972C440 972 437 971 434 968C353 905 285 809 232 681C181 560 156 445 156 336L156 164C156 55 181-60 232-181C285-310 353-405 434-468C437-471 440-472 444-472Z"></path></g></g><g transform="translate(5103.9,0)"><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(617,-150) scale(0.707)"><g><path d="M360 130C360 206 308 254 205 274C158 283 128 294 112 305C96 316 88 332 88 351C88 398 123 421 193 421C261 421 298 383 303 306C304 298 309 294 319 294C330 294 336 303 336 321L336 420C336 439 331 448 321 448C310 448 295 430 285 422C260 439 229 448 193 448C104 448 33 408 33 323C33 289 47 260 76 237C111 208 144 202 207 191C272 178 305 149 305 104C305 47 270 18 199 18C130 18 86 64 67 155C64 168 59 175 50 175C39 175 33 165 33 146L33 17C33-2 38-11 48-11C51-11 56-8 64-1C82 15 74 12 92 30C121 3 157-11 199-11C294-11 360 38 360 130Z"></path><path d="M364 378C364 417 327 442 288 442C237 442 198 412 172 351L172 442L28 431L28 393C63 393 84 390 92 384C100 378 104 365 104 342L104 79C104 60 101 48 94 44C87 40 65 38 28 38L28 0L143 3C185 4 228 3 271 0L271 38L247 38C214 38 193 41 186 46C179 51 176 63 176 81L176 232C176 275 184 314 199 347C219 390 248 412 287 413C277 403 272 391 272 377C272 346 287 331 318 331C345 331 364 352 364 378Z" transform="translate(394,0)"></path><path d="M388 354C388 349 386 342 382 332L286 91L179 356C175 365 173 370 173 371C173 386 192 393 230 393L230 431L118 428C94 427 61 428 19 431L19 393C75 393 84 395 98 359L240 10C245-4 253-11 264-11C275-11 283-4 288 10L417 329C421 340 425 349 430 357C444 381 470 393 508 393L508 431C475 428 449 427 430 428L341 431L341 393C370 392 388 380 388 354Z" transform="translate(786,0)"></path></g></g></g><g transform="translate(6700.1,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(7144.7,0)"></g><g transform="translate(7476.7,0)"><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(617,-150) scale(0.707)"><g><path d="M364 378C364 417 327 442 288 442C237 442 198 412 172 351L172 442L28 431L28 393C63 393 84 390 92 384C100 378 104 365 104 342L104 79C104 60 101 48 94 44C87 40 65 38 28 38L28 0L143 3C185 4 228 3 271 0L271 38L247 38C214 38 193 41 186 46C179 51 176 63 176 81L176 232C176 275 184 314 199 347C219 390 248 412 287 413C277 403 272 391 272 377C272 346 287 331 318 331C345 331 364 352 364 378Z"></path><path d="M415 251C415 366 348 448 236 448C176 448 126 425 85 378C47 334 28 281 28 220C28 157 49 104 91 58C133 12 185-11 247-11C304-11 348 9 378 48C403 81 415 105 415 121C415 131 409 136 398 136C390 136 385 131 382 120C360 54 317 21 253 21C208 21 173 42 146 85C127 116 118 163 117 227L387 227C409 227 415 229 415 251M326 349C337 316 342 284 342 255L118 255C121 321 138 366 168 389C193 409 215 419 236 419C281 419 311 396 326 349Z" transform="translate(392,0)"></path><path d="M255 442C193 442 141 419 98 374C55 329 34 276 34 214C34 153 55 100 96 55C137 10 187-13 248-13C297-13 339 8 374 51L374-115C374-134 371-146 364-150C357-154 335-155 298-155L298-194L412-191L527-194L527-155C490-155 468-154 461-150C454-146 450-134 450-115L450 442L422 442L387 358C364 401 320 442 255 442M251 16C210 16 177 40 153 88C134 126 124 168 124 214C124 261 135 303 157 341C183 386 218 409 261 409C326 409 377 342 377 275L377 136C377 75 311 16 251 16Z" transform="translate(836,0)"></path></g></g></g><g transform="translate(9108.2,0)"><g><path d="M89-468C170-405 238-310 291-181C342-60 367 55 367 164L367 336C367 445 342 560 291 681C238 810 170 905 89 968C85 971 82 972 79 972C68 972 62 966 62 955C62 950 64 945 68 942C140 887 198 795 241 664C278 552 297 443 297 336L297 164C297 57 278-52 241-164C198-295 140-387 68-442C64-445 62-450 62-455C62-466 68-472 79-472C82-472 86-471 89-468Z"></path></g></g><g transform="translate(9631.2,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(9909.2,0)"></g><g transform="translate(12075.9,0)"><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(617,-150) scale(0.707)"><g><path d="M360 130C360 206 308 254 205 274C158 283 128 294 112 305C96 316 88 332 88 351C88 398 123 421 193 421C261 421 298 383 303 306C304 298 309 294 319 294C330 294 336 303 336 321L336 420C336 439 331 448 321 448C310 448 295 430 285 422C260 439 229 448 193 448C104 448 33 408 33 323C33 289 47 260 76 237C111 208 144 202 207 191C272 178 305 149 305 104C305 47 270 18 199 18C130 18 86 64 67 155C64 168 59 175 50 175C39 175 33 165 33 146L33 17C33-2 38-11 48-11C51-11 56-8 64-1C82 15 74 12 92 30C121 3 157-11 199-11C294-11 360 38 360 130Z"></path><path d="M364 378C364 417 327 442 288 442C237 442 198 412 172 351L172 442L28 431L28 393C63 393 84 390 92 384C100 378 104 365 104 342L104 79C104 60 101 48 94 44C87 40 65 38 28 38L28 0L143 3C185 4 228 3 271 0L271 38L247 38C214 38 193 41 186 46C179 51 176 63 176 81L176 232C176 275 184 314 199 347C219 390 248 412 287 413C277 403 272 391 272 377C272 346 287 331 318 331C345 331 364 352 364 378Z" transform="translate(394,0)"></path><path d="M388 354C388 349 386 342 382 332L286 91L179 356C175 365 173 370 173 371C173 386 192 393 230 393L230 431L118 428C94 427 61 428 19 431L19 393C75 393 84 395 98 359L240 10C245-4 253-11 264-11C275-11 283-4 288 10L417 329C421 340 425 349 430 357C444 381 470 393 508 393L508 431C475 428 449 427 430 428L341 431L341 393C370 392 388 380 388 354Z" transform="translate(786,0)"></path></g></g></g><g transform="translate(13949.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(15005.6,0)"><path d="M449 128C449 156 439 170 411 170C384 170 373 155 373 128C373 86 337 62 298 62C243 62 226 85 226 134L226 365L383 365C412 365 426 376 426 398C426 424 410 433 383 433L226 433L226 510C226 539 221 554 189 554C162 554 151 540 151 510L151 433L69 433C40 433 25 421 25 398C25 376 39 365 68 365L151 365L151 128C151 41 207-6 293-6C377-6 449 46 449 128Z"></path><path d="M262-6C321-6 370 17 410 62C448 105 467 157 467 216C467 235 467 249 466 257C463 296 444 335 407 374C366 418 318 440 262 440C203 440 154 417 114 371C76 328 57 276 57 216C57 156 76 104 115 60C154 16 203-6 262-6M391 223C391 142 339 62 262 62C185 62 133 142 133 223C133 302 186 372 262 372C338 372 391 302 391 223Z" transform="translate(525,0)"></path><path d="M262-6C321-6 370 17 410 62C448 105 467 157 467 216C467 235 467 249 466 257C463 296 444 335 407 374C366 418 318 440 262 440C203 440 154 417 114 371C76 328 57 276 57 216C57 156 76 104 115 60C154 16 203-6 262-6M391 223C391 142 339 62 262 62C185 62 133 142 133 223C133 302 186 372 262 372C338 372 391 302 391 223Z" transform="translate(1050,0)"></path><path d="M424 68L300 68L300 567C300 601 291 611 257 611L102 611C73 611 58 599 58 576C58 554 72 543 101 543L225 543L225 68L102 68C73 68 58 57 58 34C58 11 72 0 101 0L424 0C453 0 467 11 467 34C467 58 451 68 424 68Z" transform="translate(1575,0)"></path><path d="M418-167C451-167 468-155 468-132C468-109 451-97 418-97L106-97C73-97 56-109 56-132C56-155 73-167 106-167Z" transform="translate(2100,0)"></path><path d="M449 128C449 156 439 170 411 170C384 170 373 155 373 128C373 86 337 62 298 62C243 62 226 85 226 134L226 365L383 365C412 365 426 376 426 398C426 424 410 433 383 433L226 433L226 510C226 539 221 554 189 554C162 554 151 540 151 510L151 433L69 433C40 433 25 421 25 398C25 376 39 365 68 365L151 365L151 128C151 41 207-6 293-6C377-6 449 46 449 128Z" transform="translate(2625,0)"></path><path d="M316 552C316 581 292 605 263 605C234 605 210 581 210 552C210 522 233 498 263 498C293 498 316 522 316 552M269 433L130 433C101 433 86 422 86 400C86 377 101 365 130 365L237 365L237 68L122 68C93 68 78 57 78 34C78 11 93 0 122 0L411 0C440 0 455 11 455 34C455 57 440 68 411 68L312 68L312 389C312 423 303 433 269 433Z" transform="translate(3150,0)"></path><path d="M460 68L460 301C460 322 456 346 449 375C438 416 411 437 368 437C328 437 296 421 272 390C255 421 230 437 196 437C166 437 139 426 114 405C110 424 97 431 72 431L40 431C11 431-4 420-4 398C-4 366 18 363 52 363L52 68C17 68-4 66-4 33C-4 11 11 0 40 0L127 0C156 0 171 11 171 33C171 65 149 68 115 68L115 240C115 299 140 369 192 369C213 369 224 344 224 293L224 68C198 67 181 58 181 33C181 11 196 0 225 0L299 0C329 0 344 11 344 33C344 64 321 68 288 68L288 240C288 299 313 369 364 369C386 369 397 344 397 293L397 68C370 67 353 58 353 33C353 11 368 0 398 0L472 0C501 0 516 11 516 33C516 65 494 68 460 68Z" transform="translate(3675,0)"></path><path d="M133 188L421 188C453 188 464 195 464 228C464 352 391 440 270 440C209 440 158 418 117 374C76 330 55 278 55 217C55 154 77 101 122 58C167 15 222-6 285-6C347-6 393 10 424 43C451 71 464 94 464 111C464 132 451 142 426 142C409 142 397 134 390 118C374 81 341 62 291 62C210 62 149 119 133 188M270 372C339 372 378 333 386 254L134 254C148 314 198 372 270 372Z" transform="translate(4200,0)"></path><path d="M262-6C321-6 370 17 410 62C448 105 467 157 467 216C467 235 467 249 466 257C463 296 444 335 407 374C366 418 318 440 262 440C203 440 154 417 114 371C76 328 57 276 57 216C57 156 76 104 115 60C154 16 203-6 262-6M391 223C391 142 339 62 262 62C185 62 133 142 133 223C133 302 186 372 262 372C338 372 391 302 391 223Z" transform="translate(4725,0)"></path><path d="M385 431L313 431C284 431 269 420 269 397C269 374 283 363 312 363L353 363L353 158C353 118 339 91 311 78C288 67 266 62 245 62C186 62 171 73 171 122L171 387C171 421 162 431 128 431L56 431C27 431 12 420 12 397C12 374 26 363 55 363L96 363L96 116C96 35 144-6 239-6C283-6 321 5 353 28C357 7 370 0 396 0L468 0C497 0 512 11 512 34C512 57 498 68 469 68L428 68L428 387C428 421 419 431 385 431Z" transform="translate(5250,0)"></path><path d="M449 128C449 156 439 170 411 170C384 170 373 155 373 128C373 86 337 62 298 62C243 62 226 85 226 134L226 365L383 365C412 365 426 376 426 398C426 424 410 433 383 433L226 433L226 510C226 539 221 554 189 554C162 554 151 540 151 510L151 433L69 433C40 433 25 421 25 398C25 376 39 365 68 365L151 365L151 128C151 41 207-6 293-6C377-6 449 46 449 128Z" transform="translate(5775,0)"></path><path d="M418-167C451-167 468-155 468-132C468-109 451-97 418-97L106-97C73-97 56-109 56-132C56-155 73-167 106-167Z" transform="translate(6300,0)"></path><path d="M459 127C459 196 405 239 298 258L231 270C170 281 140 297 140 320C140 360 209 372 260 372C319 372 351 355 354 321C357 295 366 284 391 284C419 284 430 297 430 328L430 396C430 425 419 440 396 440C380 440 370 434 365 421C336 434 302 440 262 440C231 440 203 437 179 431C108 413 72 376 72 320C72 245 136 218 213 205C242 200 260 196 268 195C319 188 391 175 391 127C391 84 351 62 270 62C207 62 166 90 148 146C141 169 138 178 110 178C82 178 72 163 72 133L72 38C72 9 83-6 105-6C122-6 135 6 144 29C177 6 219-6 269-6C374-6 459 35 459 127Z" transform="translate(6825,0)"></path><path d="M133 188L421 188C453 188 464 195 464 228C464 352 391 440 270 440C209 440 158 418 117 374C76 330 55 278 55 217C55 154 77 101 122 58C167 15 222-6 285-6C347-6 393 10 424 43C451 71 464 94 464 111C464 132 451 142 426 142C409 142 397 134 390 118C374 81 341 62 291 62C210 62 149 119 133 188M270 372C339 372 378 333 386 254L134 254C148 314 198 372 270 372Z" transform="translate(7350,0)"></path><path d="M148 216C148 246 158 278 178 311C202 352 244 372 304 372C341 372 359 370 359 367C360 332 375 315 406 315C434 315 454 336 454 364C454 415 404 440 304 440C223 440 163 413 124 360C90 314 73 266 73 216C73 154 94 101 136 58C178 15 231-6 293-6C358-6 404 11 432 46C455 74 466 96 466 111C466 132 453 142 428 142C409 142 397 134 392 118C374 81 343 62 298 62C214 62 148 132 148 216Z" transform="translate(7875,0)"></path></g><g transform="translate(23405.6,0)"><path d="M249-11C311-11 363 11 406 55C449 99 471 152 471 214C471 277 450 332 408 378C366 424 313 448 250 448C187 448 135 424 92 378C49 332 28 277 28 214C28 152 49 99 92 55C135 11 188-11 249-11M250 21C202 21 166 42 141 85C125 113 117 159 117 222C117 283 125 327 140 355C164 398 200 419 249 419C296 419 332 398 357 357C374 329 382 284 382 222C382 106 348 21 250 21Z" transform="translate(332,0)"></path><path d="M364 378C364 417 327 442 288 442C237 442 198 412 172 351L172 442L28 431L28 393C63 393 84 390 92 384C100 378 104 365 104 342L104 79C104 60 101 48 94 44C87 40 65 38 28 38L28 0L143 3C185 4 228 3 271 0L271 38L247 38C214 38 193 41 186 46C179 51 176 63 176 81L176 232C176 275 184 314 199 347C219 390 248 412 287 413C277 403 272 391 272 377C272 346 287 331 318 331C345 331 364 352 364 378Z" transform="translate(832,0)"></path></g><g transform="translate(24961.6,0)"><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(500,0)"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(1000,0)"></path></g><g transform="translate(26461.6,0)"></g><g transform="translate(26793.6,0)"><path d="M360 130C360 206 308 254 205 274C158 283 128 294 112 305C96 316 88 332 88 351C88 398 123 421 193 421C261 421 298 383 303 306C304 298 309 294 319 294C330 294 336 303 336 321L336 420C336 439 331 448 321 448C310 448 295 430 285 422C260 439 229 448 193 448C104 448 33 408 33 323C33 289 47 260 76 237C111 208 144 202 207 191C272 178 305 149 305 104C305 47 270 18 199 18C130 18 86 64 67 155C64 168 59 175 50 175C39 175 33 165 33 146L33 17C33-2 38-11 48-11C51-11 56-8 64-1C82 15 74 12 92 30C121 3 157-11 199-11C294-11 360 38 360 130Z"></path></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2556 -972 1 1444"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:17.3"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M475 604C482 613 485 626 485 644L243 644C174 644 135 648 128 657C125 660 122 667 120 676L89 676L55 464L88 464C98 520 106 550 112 555C115 558 146 560 205 560L401 560L295 410C214 295 174 171 174 36C174-3 190-22 223-22C256-22 272-3 272 36L272 87C272 239 296 349 343 416Z" transform="translate(500,0)"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(1000,0)"></path><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z" transform="translate(1278,0)"></path></g><g transform="translate(2167,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="T_{\text{srv}}" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="3.611ex" height="1.889ex" role="img" focusable="false" viewBox="0 -677 1596.1 834.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(617,-150) scale(0.707)"><g><path d="M360 130C360 206 308 254 205 274C158 283 128 294 112 305C96 316 88 332 88 351C88 398 123 421 193 421C261 421 298 383 303 306C304 298 309 294 319 294C330 294 336 303 336 321L336 420C336 439 331 448 321 448C310 448 295 430 285 422C260 439 229 448 193 448C104 448 33 408 33 323C33 289 47 260 76 237C111 208 144 202 207 191C272 178 305 149 305 104C305 47 270 18 199 18C130 18 86 64 67 155C64 168 59 175 50 175C39 175 33 165 33 146L33 17C33-2 38-11 48-11C51-11 56-8 64-1C82 15 74 12 92 30C121 3 157-11 199-11C294-11 360 38 360 130Z"></path><path d="M364 378C364 417 327 442 288 442C237 442 198 412 172 351L172 442L28 431L28 393C63 393 84 390 92 384C100 378 104 365 104 342L104 79C104 60 101 48 94 44C87 40 65 38 28 38L28 0L143 3C185 4 228 3 271 0L271 38L247 38C214 38 193 41 186 46C179 51 176 63 176 81L176 232C176 275 184 314 199 347C219 390 248 412 287 413C277 403 272 391 272 377C272 346 287 331 318 331C345 331 364 352 364 378Z" transform="translate(394,0)"></path><path d="M388 354C388 349 386 342 382 332L286 91L179 356C175 365 173 370 173 371C173 386 192 393 230 393L230 431L118 428C94 427 61 428 19 431L19 393C75 393 84 395 98 359L240 10C245-4 253-11 264-11C275-11 283-4 288 10L417 329C421 340 425 349 430 357C444 381 470 393 508 393L508 431C475 428 449 427 430 428L341 431L341 393C370 392 388 380 388 354Z" transform="translate(786,0)"></path></g></g></g></g></g></svg></span>
+is the server’s timeout and
+<span class="math inline"><svg aria-label="T_{\text{req}}" style="vertical-align: -0.65ex;" xmlns="http://www.w3.org/2000/svg" width="3.691ex" height="2.181ex" role="img" focusable="false" viewBox="0 -677 1631.5 964.2"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(617,-150) scale(0.707)"><g><path d="M364 378C364 417 327 442 288 442C237 442 198 412 172 351L172 442L28 431L28 393C63 393 84 390 92 384C100 378 104 365 104 342L104 79C104 60 101 48 94 44C87 40 65 38 28 38L28 0L143 3C185 4 228 3 271 0L271 38L247 38C214 38 193 41 186 46C179 51 176 63 176 81L176 232C176 275 184 314 199 347C219 390 248 412 287 413C277 403 272 391 272 377C272 346 287 331 318 331C345 331 364 352 364 378Z"></path><path d="M415 251C415 366 348 448 236 448C176 448 126 425 85 378C47 334 28 281 28 220C28 157 49 104 91 58C133 12 185-11 247-11C304-11 348 9 378 48C403 81 415 105 415 121C415 131 409 136 398 136C390 136 385 131 382 120C360 54 317 21 253 21C208 21 173 42 146 85C127 116 118 163 117 227L387 227C409 227 415 229 415 251M326 349C337 316 342 284 342 255L118 255C121 321 138 366 168 389C193 409 215 419 236 419C281 419 311 396 326 349Z" transform="translate(392,0)"></path><path d="M255 442C193 442 141 419 98 374C55 329 34 276 34 214C34 153 55 100 96 55C137 10 187-13 248-13C297-13 339 8 374 51L374-115C374-134 371-146 364-150C357-154 335-155 298-155L298-194L412-191L527-194L527-155C490-155 468-154 461-150C454-146 450-134 450-115L450 442L422 442L387 358C364 401 320 442 255 442M251 16C210 16 177 40 153 88C134 126 124 168 124 214C124 261 135 303 157 341C183 386 218 409 261 409C326 409 377 342 377 275L377 136C377 75 311 16 251 16Z" transform="translate(836,0)"></path></g></g></g></g></g></svg></span>
+is one the caller requests; with no request,
+<span class="math inline"><svg aria-label="T_{\text{eff}} = T_{\text{srv}}" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="9.827ex" height="1.889ex" role="img" focusable="false" viewBox="0 -677 4343.4 834.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(617,-150) scale(0.707)"><g><path d="M415 251C415 366 348 448 236 448C176 448 126 425 85 378C47 334 28 281 28 220C28 157 49 104 91 58C133 12 185-11 247-11C304-11 348 9 378 48C403 81 415 105 415 121C415 131 409 136 398 136C390 136 385 131 382 120C360 54 317 21 253 21C208 21 173 42 146 85C127 116 118 163 117 227L387 227C409 227 415 229 415 251M326 349C337 316 342 284 342 255L118 255C121 321 138 366 168 389C193 409 215 419 236 419C281 419 311 396 326 349Z"></path><path d="M265 705C176 705 110 633 110 544L110 434L33 434L33 396L110 396L110 79C110 60 107 48 100 44C93 40 71 39 34 39L34 0L149 3C191 4 234 3 277 0L277 39L253 39C220 39 199 41 192 46C185 51 182 63 182 81L182 396L294 396L294 434L179 434L179 545C179 605 210 675 265 675C273 675 280 674 287 672C272 664 264 650 264 631C264 600 279 584 310 584C341 584 357 600 357 632C357 677 310 705 265 705Z" transform="translate(444,0)"></path><path d="M265 705C176 705 110 633 110 544L110 434L33 434L33 396L110 396L110 79C110 60 107 48 100 44C93 40 71 39 34 39L34 0L149 3C191 4 234 3 277 0L277 39L253 39C220 39 199 41 192 46C185 51 182 63 182 81L182 396L294 396L294 434L179 434L179 545C179 605 210 675 265 675C273 675 280 674 287 672C272 664 264 650 264 631C264 600 279 584 310 584C341 584 357 600 357 632C357 677 310 705 265 705Z" transform="translate(750,0)"></path></g></g></g><g transform="translate(1691.5,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2747.3,0)"><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(617,-150) scale(0.707)"><g><path d="M360 130C360 206 308 254 205 274C158 283 128 294 112 305C96 316 88 332 88 351C88 398 123 421 193 421C261 421 298 383 303 306C304 298 309 294 319 294C330 294 336 303 336 321L336 420C336 439 331 448 321 448C310 448 295 430 285 422C260 439 229 448 193 448C104 448 33 408 33 323C33 289 47 260 76 237C111 208 144 202 207 191C272 178 305 149 305 104C305 47 270 18 199 18C130 18 86 64 67 155C64 168 59 175 50 175C39 175 33 165 33 146L33 17C33-2 38-11 48-11C51-11 56-8 64-1C82 15 74 12 92 30C121 3 157-11 199-11C294-11 360 38 360 130Z"></path><path d="M364 378C364 417 327 442 288 442C237 442 198 412 172 351L172 442L28 431L28 393C63 393 84 390 92 384C100 378 104 365 104 342L104 79C104 60 101 48 94 44C87 40 65 38 28 38L28 0L143 3C185 4 228 3 271 0L271 38L247 38C214 38 193 41 186 46C179 51 176 63 176 81L176 232C176 275 184 314 199 347C219 390 248 412 287 413C277 403 272 391 272 377C272 346 287 331 318 331C345 331 364 352 364 378Z" transform="translate(394,0)"></path><path d="M388 354C388 349 386 342 382 332L286 91L179 356C175 365 173 370 173 371C173 386 192 393 230 393L230 431L118 428C94 427 61 428 19 431L19 393C75 393 84 395 98 359L240 10C245-4 253-11 264-11C275-11 283-4 288 10L417 329C421 340 425 349 430 357C444 381 470 393 508 393L508 431C475 428 449 427 430 428L341 431L341 393C370 392 388 380 388 354Z" transform="translate(786,0)"></path></g></g></g></g></g></svg></span>.
+The model’s call path passes <code>/*requested_timeout*/ None</code>, so
+in practice the server value governs. The output budget is
+<span class="math inline"><svg aria-label="B = 1.2\,L" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="9.544ex" height="1.548ex" role="img" focusable="false" viewBox="0 -684 4218.6 684"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M756 543C756 634 666 683 568 683L236 683C213 683 203 682 203 659C203 643 223 644 235 644C265 643 283 641 288 640C293 639 295 636 295 631C295 629 294 623 291 613L159 82C154 60 144 47 129 42C122 40 104 39 73 39C52 39 42 31 42 15C42 5 52 0 73 0L426 0C491 0 551 20 608 59C671 102 703 155 703 217C703 296 638 344 567 358C655 379 756 446 756 543M554 644C623 644 658 612 658 547C658 496 638 454 596 420C554 386 507 370 456 370L317 370L377 610C385 644 385 644 427 644M582 299C596 276 603 253 603 228C603 176 583 131 542 94C501 57 455 39 402 39L267 39C257 39 250 39 246 40C240 40 237 42 237 45C237 46 237 49 238 53C269 180 293 276 309 340L493 340C536 340 565 326 582 299Z"></path></g><g transform="translate(1036.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2092.6,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(500,0)"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(778,0)"></path></g><g transform="translate(3370.6,0)"></g><g transform="translate(3537.6,0)"><path d="M520 667C520 678 513 683 500 683L354 680L223 683C208 684 200 676 200 659C200 652 203 647 209 646C218 645 226 644 231 644C262 643 279 641 284 640C289 639 292 636 292 631C292 629 291 623 288 613L156 82C150 60 140 47 125 42C119 40 101 39 70 39C49 39 39 31 39 15C39 5 49 0 70 0L527 0C552 0 554 0 561 19L639 233C642 240 643 245 643 248C643 258 638 263 627 263C617 263 612 254 607 240C588 191 570 154 555 131C518 75 455 39 363 39L270 39C259 39 252 39 249 40C242 40 239 42 239 45C239 47 241 54 244 67L377 601C383 624 396 637 415 642C421 643 442 644 478 644C506 644 520 644 520 667Z"></path></g></g></g></svg></span>
+tokens, where
+<span class="math inline"><svg aria-label="L" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="1.541ex" height="1.548ex" role="img" focusable="false" viewBox="0 -684 681 684"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M520 667C520 678 513 683 500 683L354 680L223 683C208 684 200 676 200 659C200 652 203 647 209 646C218 645 226 644 231 644C262 643 279 641 284 640C289 639 292 636 292 631C292 629 291 623 288 613L156 82C150 60 140 47 125 42C119 40 101 39 70 39C49 39 39 31 39 15C39 5 49 0 70 0L527 0C552 0 554 0 561 19L639 233C642 240 643 245 643 248C643 258 638 263 627 263C617 263 612 254 607 240C588 191 570 154 555 131C518 75 455 39 363 39L270 39C259 39 252 39 249 40C242 40 239 42 239 45C239 47 241 54 244 67L377 601C383 624 396 637 415 642C421 643 442 644 478 644C506 644 520 644 520 667Z"></path></g></g></g></svg></span>
+is the tool’s <code>output_token_limit</code> or the model default and
+1.2 is the 20 percent allowance in
+<code>with_serialization_allowance</code>.</p>
+<h2 id="approving-mcp-tool-calls">Approving MCP tool calls</h2>
+<h3 id="hints-and-modes">Hints and modes</h3>
+<p>Codex reads three MCP tool annotations: <code>read_only_hint</code>,
+<code>destructive_hint</code>, and <code>open_world_hint</code>. The
+approval mode decides how far to trust them. It comes from the tool’s
+<code>approval_mode</code>, then the server’s
+<code>default_tools_approval_mode</code>, then <code>auto</code>. The
+decision is short, in
+<code>codex-rs/core/src/mcp_tool_call.rs</code>:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="kw">fn</span> requires_mcp_tool_approval_for_mode(</span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>    annotations<span class="op">:</span> <span class="dt">Option</span><span class="op">&lt;&amp;</span>ToolAnnotations<span class="op">&gt;,</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>    approval_mode<span class="op">:</span> AppToolApproval<span class="op">,</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>) <span class="op">-&gt;</span> <span class="dt">bool</span> <span class="op">{</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">match</span> approval_mode <span class="op">{</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>        <span class="pp">AppToolApproval::</span>Auto <span class="op">=&gt;</span> requires_mcp_tool_approval(annotations)<span class="op">,</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>        <span class="pp">AppToolApproval::</span>Prompt <span class="op">=&gt;</span> <span class="cn">true</span><span class="op">,</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>        <span class="pp">AppToolApproval::</span>Writes <span class="op">=&gt;</span> <span class="op">!</span>annotations</span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>            <span class="op">.</span>and_then(<span class="op">|</span>annotations<span class="op">|</span> annotations<span class="op">.</span>read_only_hint)</span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>            <span class="op">.</span>unwrap_or(<span class="cn">false</span>)<span class="op">,</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>        <span class="pp">AppToolApproval::</span>Approve <span class="op">=&gt;</span> <span class="cn">false</span><span class="op">,</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>Under <code>auto</code>, <code>requires_mcp_tool_approval</code>
+skips the prompt when <code>read_only_hint</code> is true, and otherwise
+asks when <code>destructive_hint</code> or <code>open_world_hint</code>
+is true or absent. The table shows whether Codex asks, by mode and by
+what the hints say.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Mode</th>
+<th>Read-only hint true</th>
+<th>Destructive or open-world true or absent</th>
+<th>Both false, not read-only</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>auto</code> (default)</td>
+<td>No</td>
+<td>Ask</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>writes</code></td>
+<td>No</td>
+<td>Ask</td>
+<td>Ask</td>
+</tr>
+<tr>
+<td><code>prompt</code></td>
+<td>Ask</td>
+<td>Ask</td>
+<td>Ask</td>
+</tr>
+<tr>
+<td><code>approve</code></td>
+<td>No</td>
+<td>No</td>
+<td>No</td>
+</tr>
+</tbody>
+</table>
+<p>Two shortcuts run first.
+<code>mcp_permission_prompt_is_auto_approved</code> in
+<code>codex-rs/codex-mcp/src/mcp/mod.rs</code> skips the prompt when the
+mode is <code>approve</code>, or when <code>approval_policy</code> is
+<code>never</code> and the permission profile is disabled, external, or
+has full disk write access. Strict auto review disables both shortcuts.
+A call that needs approval under policy <code>never</code> is denied
+with “MCP tool call requires approval, but approval policy is
+never”.</p>
+<p>The hints come from the server, so a destructive tool marked
+<code>read_only_hint: true</code> passes silently under
+<code>auto</code> and <code>writes</code>. Use <code>prompt</code> for a
+server you do not control.</p>
+<h3 id="combining-policies">Combining policies</h3>
+<p>When configuration layers and requirements each set a mode,
+<code>AppToolApproval::restrict_to</code> in
+<code>codex-rs/config/src/mcp_types.rs</code> keeps the stricter one.
+<code>prompt</code> beats everything, and <code>approve</code> yields to
+the other mode. Its doc comment explains the one surprise:
+<code>auto</code> and <code>writes</code> “are incomparable: each can
+require approval for a tool the other would approve. Their conservative
+intersection is <code>Prompt</code>.”</p>
+<h3 id="remembering-a-decision">Remembering a decision</h3>
+<p>The prompt offers “Allow”, “Allow for this session”, “Allow and don’t
+ask me again”, and “Cancel”. It runs only after
+<code>PermissionRequest</code> hooks and the reviewer policy (see <a
+href="ch13-approvals.html">Chapter 13</a>). Grants are keyed by
+<code>McpToolApprovalKey</code>: server key, plugin id, connector id,
+account link id, and tool name. Remembered grants exist only in
+<code>auto</code> mode.</p>
+<p>“Allow for this session” stores the key in the session’s in-memory
+approval store. “Allow and don’t ask me again” writes
+<code>approval_mode = "approve"</code> into the project config layer
+that defines the server, or else into user config, under
+<code>[mcp_servers.&lt;server&gt;.tools.&lt;tool&gt;]</code>, or the
+matching <code>apps</code> or <code>plugins</code> path, then reloads
+the user layer. That option needs the
+<code>tool_call_mcp_elicitation</code> feature (STABLE, on by default)
+and never appears for servers from a selected plugin or scoped to one
+environment, because saved config, keyed by a bare server name, cannot
+name that exact owner.</p>
+<p>A third lifetime belongs to the host. A host that keeps threads
+across processes can attach a store that Core checks before it
+prompts:</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">trait</span> McpToolApprovalStore<span class="op">:</span> <span class="bu">Send</span> <span class="op">+</span> <span class="bu">Sync</span> <span class="op">{</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Check the current principal and exact key without blocking, including at handoff.</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> contains(<span class="op">&amp;</span><span class="kw">self</span><span class="op">,</span> thread_id<span class="op">:</span> ThreadId<span class="op">,</span> key<span class="op">:</span> <span class="op">&amp;</span>McpToolApprovalKey) <span class="op">-&gt;</span> <span class="dt">bool</span><span class="op">;</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Atomically add a single grant. Publish it to `contains` only after durable acknowledgement.</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> save<span class="op">&lt;</span><span class="ot">&#39;a</span><span class="op">&gt;</span>(</span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>        <span class="op">&amp;</span><span class="ot">&#39;a</span> <span class="kw">self</span><span class="op">,</span></span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>        thread_id<span class="op">:</span> ThreadId<span class="op">,</span></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>        key<span class="op">:</span> <span class="op">&amp;</span><span class="ot">&#39;a</span> McpToolApprovalKey<span class="op">,</span></span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>    ) <span class="op">-&gt;</span> BoxFuture<span class="op">&lt;</span><span class="ot">&#39;a</span><span class="op">,</span> <span class="pp">anyhow::</span><span class="dt">Result</span><span class="op">&lt;</span>()<span class="op">&gt;&gt;;</span></span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>The doc comment tells the host to bind each instance to one
+authenticated workspace member and to check that member on every lookup
+and save. Core consults the store only for host-owned Apps tools in
+<code>auto</code> mode with both a connector id and a link id, and saves
+only when the user answered. Core does not persist these grants itself;
+the trait keeps them tied to a principal that only the host knows. No
+implementation exists in the open-source tree.</p>
+<h2 id="elicitation">Elicitation</h2>
+<p>Elicitation is the server asking the user a question mid-call, as a
+form with a JSON schema or as a URL. The callback built in
+<code>codex-rs/codex-mcp/src/elicitation.rs</code> applies policy before
+any prompt:</p>
+<ol type="1">
+<li>A request whose approval kind is a tool suggestion is declined.</li>
+<li>A request with no authority or permission profile for the server is
+declined.</li>
+<li>A form with an empty schema, a pure confirmation, is accepted when
+permission prompts would be auto-approved.</li>
+<li><code>elicitation_is_rejected_by_policy</code> declines when
+<code>approval_policy</code> is <code>never</code>, or
+<code>granular</code> without MCP elicitations.</li>
+<li>Otherwise a reviewer may answer, or Codex emits an event and waits
+for the client.</li>
+</ol>
+<p>While an elicitation is outstanding, Core’s
+<code>ElicitationService</code> in
+<code>codex-rs/core/src/elicitation.rs</code> holds two
+reference-counted pauses, on tool-result delivery and on command
+timeouts. A slow answer cannot make an unrelated command time out, but a
+leaked guard stalls the turn.</p>
+<h2 id="the-codex-mcp-cli">The <code>codex mcp</code> CLI</h2>
+<p><code>McpSubcommand</code> in
+<code>codex-rs/cli/src/mcp_cmd.rs</code> has six subcommands:
+<code>list</code>, <code>get</code>, <code>add</code>,
+<code>remove</code>, <code>login</code>, and <code>logout</code>.
+<code>add</code> takes <code>--url</code> or a trailing
+<code>-- &lt;COMMAND&gt;...</code>, and clap requires exactly one.</p>
+<div class="sourceCode" id="cb4"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">codex</span> mcp add docs <span class="at">--</span> npx <span class="at">-y</span> @example/docs-mcp</span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a><span class="ex">codex</span> mcp add linear <span class="at">--url</span> https://mcp.example.com/mcp <span class="at">--oauth-client-registration</span> dcr</span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a><span class="ex">codex</span> mcp login linear <span class="at">--scopes</span> read,write <span class="at">--no-browser</span></span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a><span class="ex">codex</span> mcp list <span class="at">--json</span></span></code></pre></div>
+<p><code>add</code> writes a global server entry and, for an HTTP server
+that supports OAuth, prints “Detected OAuth support. Starting OAuth
+flow…” and logs in at once. <code>login --no-browser</code> accepts a
+pasted callback URL, which suits a remote shell.</p>
+<h2 id="codex-as-a-server-a-short-history">Codex as a server: a short
+history</h2>
+<p>Codex used to be an MCP server too. Commit <code>531f3836a1e</code>
+(2026-09-05) is “Remove the deprecated <code>codex mcp-server</code>
+command (#42993)”, and at the pinned commit the CLI’s
+<code>Mcp(McpCli)</code> variant reads “Manage external MCP servers for
+Codex”.</p>
+<p>The one standalone MCP server crate left is
+<code>message-board-mcp</code>. Its README describes
+<code>MessageBoardMcpServer</code> as an
+<code>rmcp::ServerHandler</code> over the agent message-board tools. Its
+HTTP binary listens on <code>127.0.0.1:7777</code> by default and reads
+a bearer token from <code>CODEX_MESSAGE_BOARD_TOKEN</code>; it ships as
+a plugin (see <a href="ch18-skills-plugins-hooks.html">Chapter 18</a>
+and <a href="ch20-multi-agent.html">Chapter 20</a>). Two smaller servers
+exist outside that crate: the terminal UI (TUI) runs a private loopback
+server, <code>DynamicToolMcpServer</code>, for its own client-owned
+tools, and <code>codex-rs/rmcp-client/src/bin</code> holds test
+servers.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong> MCP client
+over stdio and streamable HTTP: IMPLEMENTED.
+<code>tool_call_mcp_elicitation</code>,
+<code>mcp_lazy_stdio_startup</code>,
+<code>mcp_connection_sharing</code>: STABLE, on by default.
+<code>mcp_2026_07_28</code>, <code>mcp_tool_list_changed</code>,
+<code>non_prefixed_mcp_tool_names</code>: UNDER DEVELOPMENT, off.
+<code>codex mcp-server</code>: removed on 2026-09-05. OAuth token
+storage: PLATFORM-SPECIFIC keyring with a file fallback. Read in code,
+not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>“MCP client for <code>x</code> timed out after 30 seconds”</td>
+<td>Slow first start, such as an <code>npx</code> download</td>
+<td>Raise <code>startup_timeout_sec</code> under
+<code>[mcp_servers.x]</code></td>
+</tr>
+<tr>
+<td>“required MCP servers failed to initialize”</td>
+<td>A <code>required = true</code> server did not start</td>
+<td><code>validate_required_servers</code>; consider
+<code>startup_readiness = "catalog"</code></td>
+</tr>
+<tr>
+<td>“bearer_token is not supported for streamable_http”</td>
+<td>Inline token in TOML</td>
+<td>Use <code>bearer_token_env_var</code></td>
+</tr>
+<tr>
+<td>Tool name ends in <code>_</code> and 12 hex digits</td>
+<td>Names collided, or the joined name exceeded 128</td>
+<td><code>normalize_tools_for_model_with_prefix</code></td>
+</tr>
+<tr>
+<td>MCP tool never prompts</td>
+<td>Mode <code>approve</code>, or <code>never</code> with full
+access</td>
+<td><code>mcp_permission_prompt_is_auto_approved</code></td>
+</tr>
+<tr>
+<td>“interactive approval is unavailable in exec mode”</td>
+<td>A headless run needed a prompt</td>
+<td>Set the tool’s <code>approval_mode</code></td>
+</tr>
+<tr>
+<td>Elicitation silently declined</td>
+<td>Policy <code>never</code>, or granular without MCP elicitations</td>
+<td><code>elicitation_is_rejected_by_policy</code></td>
+</tr>
+<tr>
+<td><code>codex mcp-server</code> not found</td>
+<td>Removed on 2026-09-05</td>
+<td><code>git show 531f3836a1e</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where it lives</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Server config and transports</td>
+<td><code>codex:codex-rs/config/src/mcp_types.rs</code></td>
+<td><code>McpServerConfig</code></td>
+</tr>
+<tr>
+<td>Protocol client</td>
+<td><code>codex:codex-rs/rmcp-client/src/rmcp_client.rs</code></td>
+<td><code>RmcpClient</code></td>
+</tr>
+<tr>
+<td>OAuth token storage</td>
+<td><code>codex:codex-rs/rmcp-client/src/oauth.rs</code></td>
+<td><code>KEYRING_SERVICE</code></td>
+</tr>
+<tr>
+<td>Connection set and calls</td>
+<td><code>codex:codex-rs/codex-mcp/src/connection_manager.rs</code></td>
+<td><code>McpConnectionSet</code></td>
+</tr>
+<tr>
+<td>Model-facing names</td>
+<td><code>codex:codex-rs/codex-mcp/src/tools.rs</code></td>
+<td><code>normalize_tools_for_model_with_prefix</code></td>
+</tr>
+<tr>
+<td>Call path and approval</td>
+<td><code>codex:codex-rs/core/src/mcp_tool_call.rs</code></td>
+<td><code>requires_mcp_tool_approval_for_mode</code></td>
+</tr>
+<tr>
+<td>Elicitation policy</td>
+<td><code>codex:codex-rs/codex-mcp/src/elicitation.rs</code></td>
+<td><code>elicitation_is_rejected_by_policy</code></td>
+</tr>
+<tr>
+<td>CLI subcommands</td>
+<td><code>codex:codex-rs/cli/src/mcp_cmd.rs</code></td>
+<td><code>McpSubcommand</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Which config key decides whether a server uses stdio or
+streamable HTTP?</strong><br />
+<code>command</code> selects stdio and <code>url</code> selects
+streamable HTTP; neither is “invalid transport”.</p>
+<p><strong>What does the model see for raw tool <code>search</code> on
+server <code>docs</code>, and what does a hook see?</strong><br />
+Namespace <code>mcp__docs</code> with name <code>search</code>; hooks
+and logs see <code>mcp__docs__search</code>.</p>
+<p><strong>Under <code>auto</code>, does a tool with no annotations need
+approval?</strong><br />
+Yes: absent destructive and open-world hints count as true, so Codex
+asks.</p>
+<p><strong>Why do <code>auto</code> and <code>writes</code> combine to
+<code>prompt</code>?</strong><br />
+Each can approve a tool the other would ask about, so the only safe
+common policy is to always ask.</p>
+<p><strong>What does an outstanding elicitation pause?</strong><br />
+Tool-result delivery and command timeouts, through the reference-counted
+<code>ElicitationService</code>.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch16-network-guardian.html">&larr; 16. The Network Proxy and the Guardian</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch18-skills-plugins-hooks.html">18. Skills, Plugins, and Hooks &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

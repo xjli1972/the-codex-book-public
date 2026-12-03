@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>16. The Network Proxy and the Guardian | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch15-execpolicy.html">&larr; 15. Execpolicy and Command Safety</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch17-mcp.html">17. MCP: Tools from Other Processes &rarr;</a></nav>
+<main>
+<h1 id="the-network-proxy-and-the-guardian">16. The Network Proxy and
+the Guardian</h1>
+<div class="bigidea">
+<p>Two mechanisms carry Codex’s safety past the filesystem. The network
+proxy forces a sandboxed command’s traffic through loopback listeners
+that apply a domain allowlist, where deny entries always win, and it
+turns an allowlist miss into an approval. The Guardian replaces the
+human approver with a read-only model session that returns a JSON
+verdict within a 90-second budget, and a circuit breaker stops a turn
+that keeps getting denied.</p>
+</div>
+<p><a href="ch14-sandboxes.html">Chapter 14</a> showed how the
+operating-system sandbox confines files and how it cuts a command off
+from the network. A coding agent often needs some network, though: a
+package registry, an API it is building against, a Git remote. All or
+nothing is too coarse. The managed network proxy gives Codex a per-host
+answer, and the approval flow from <a href="ch13-approvals.html">Chapter
+13</a> gives a way to grow that answer during a session.</p>
+<p>The second half of the chapter covers the Guardian, also called auto
+review. Every approval prompt costs a person attention, and most prompts
+are routine. When <code>approvals_reviewer = "auto_review"</code>, Codex
+sends the prompt to a separate model session instead, which inspects the
+transcript and the planned action and answers allow or deny. The chapter
+covers what that reviewer sees, what it returns, how long it may take,
+and what stops it from approving its way into trouble.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch16-guardian.png"
+alt="An approval request flows from the orchestrator to the approval router, which routes it to the Guardian under auto review; the Guardian tells the client the review is in progress, sends a prompt and a JSON schema to a read-only reviewer session that may run sandboxed reads, receives a verdict, reports it to the client, and returns a ReviewDecision; denials feed a circuit breaker that can interrupt the turn." />
+<figcaption aria-hidden="true">An approval request flows from the
+orchestrator to the approval router, which routes it to the Guardian
+under auto review; the Guardian tells the client the review is in
+progress, sends a prompt and a JSON schema to a read-only reviewer
+session that may run sandboxed reads, receives a verdict, reports it to
+the client, and returns a ReviewDecision; denials feed a circuit breaker
+that can interrupt the turn.</figcaption>
+</figure>
+<p>The orchestrator raises an <code>ApprovalAction</code> when a
+requirement needs approval. The approval router runs
+<code>PermissionRequest</code> hooks first (see <a
+href="ch18-skills-plugins-hooks.html">Chapter 18</a>) and, under auto
+review, hands the request to the Guardian. The Guardian emits a
+<code>GuardianAssessmentEvent</code> with status
+<code>InProgress</code>, then starts a reviewer session: a separate
+model turn with read-only permissions and the approval policy
+<code>never</code>. The reviewer may run read-only commands in the
+shared workspace before it answers with JSON. The Guardian turns that
+answer into a <code>ReviewDecision</code>, reports <code>Approved</code>
+or <code>Denied</code> to the client, and returns the decision. The red
+arrow is the circuit breaker: enough denials in one turn interrupt
+it.</p>
+<h2 id="the-managed-network-proxy">The managed network proxy</h2>
+<h3 id="when-it-runs">When it runs</h3>
+<p>The <code>codex-network-proxy</code> crate is a local proxy with two
+listeners. Its README gives the defaults: HTTP on
+<code>127.0.0.1:3128</code> and SOCKS5 on <code>127.0.0.1:8081</code>.
+Codex prepares it for a session in two cases: managed requirements
+define network constraints (see <a href="ch25-config-auth.html">Chapter
+25</a>), or the <code>network_proxy</code> feature is on and the profile
+already allows network. A profile’s <code>[network]</code> table with
+<code>enabled = true</code> grants network access but does not start the
+proxy alone: <code>network_proxy_config_from_profile_network</code>
+forces the proxy’s own <code>enabled</code> to false. The proxy alone
+cannot stop a program that ignores proxy settings. The sandbox does
+that: with a proxy active, Seatbelt allows outbound connections only to
+loopback, and only to the proxy’s ports unless local binding is allowed,
+and Linux uses a separate network namespace (see <a
+href="ch14-sandboxes.html">Chapter 14</a>).</p>
+<p>A profile declares its network policy next to its filesystem policy.
+The README’s example, trimmed, looks like this:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode toml"><code class="sourceCode toml"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[permissions.workspace.network]</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="dt">enabled</span> <span class="op">=</span> <span class="cn">true</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="dt">proxy_url</span> <span class="op">=</span> <span class="st">&quot;http://127.0.0.1:3128&quot;</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="dt">enable_socks5</span> <span class="op">=</span> <span class="cn">true</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="dt">mode</span> <span class="op">=</span> <span class="st">&quot;full&quot;</span> <span class="co"># default when unset; use &quot;limited&quot; for read-only mode</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a><span class="kw">[permissions.workspace.network.domains]</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;*.openai.com&quot;</span> <span class="op">=</span> <span class="st">&quot;allow&quot;</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;localhost&quot;</span> <span class="op">=</span> <span class="st">&quot;allow&quot;</span></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;evil.example&quot;</span> <span class="op">=</span> <span class="st">&quot;deny&quot;</span></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a><span class="co"># macOS-only: allows proxying to a unix socket when request includes `x-unix-socket: /path`.</span></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a><span class="kw">[permissions.workspace.network.unix_sockets]</span></span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;/tmp/example.sock&quot;</span> <span class="op">=</span> <span class="st">&quot;allow&quot;</span></span></code></pre></div>
+<h3 id="pointing-children-at-the-proxy">Pointing children at the
+proxy</h3>
+<p>Programs find a proxy through environment variables, so Codex
+rewrites the child’s environment. <code>apply_proxy_env_overrides</code>
+in <code>codex-rs/network-proxy/src/proxy.rs</code> sets
+<code>CODEX_NETWORK_PROXY_ACTIVE=1</code> as a marker and
+<code>CODEX_NETWORK_ALLOW_LOCAL_BINDING</code> to <code>1</code> or
+<code>0</code>. It points the HTTP family at the HTTP listener:
+<code>HTTP_PROXY</code>, <code>HTTPS_PROXY</code>, their lowercase
+forms, and the Yarn, npm, Bundler, pip, and Docker variants. It also
+sets <code>WS_PROXY</code> and <code>WSS_PROXY</code> for websocket
+clients. <code>ALL_PROXY</code> and <code>FTP_PROXY</code> get the
+SOCKS5 URL when SOCKS5 is on. <code>PROXY_URL_ENV_KEYS</code> lists the
+16 uppercase names Codex treats as proxy settings.</p>
+<p>Three smaller settings close common gaps.
+<code>NODE_USE_ENV_PROXY=1</code> makes Node’s built-in HTTP client
+honor the variables, and <code>ELECTRON_GET_USE_PROXY=true</code> does
+the same for Electron downloads. <code>NO_PROXY</code> is emptied unless
+local binding is allowed, so local targets also pass through the proxy’s
+checks. On macOS with SOCKS5 enabled, Codex sets
+<code>GIT_SSH_COMMAND</code>, unless the user already set one, so that
+SSH Git remotes also go through the proxy.</p>
+<h3 id="how-a-host-is-decided">How a host is decided</h3>
+<p><code>host_blocked_with_lookup</code> in
+<code>codex-rs/network-proxy/src/runtime.rs</code> decides each host in
+a fixed order. Its comment lists the order: “explicit deny always wins”,
+then “local/private networking is opt-in”, then managed review
+selectors, and last, “DNS requires an allowlist match or an approval”.
+The policy is allowlist-first: with no <code>allow</code> entries, every
+request is blocked. A pattern can be an exact host,
+<code>*.example.com</code> for subdomains only, or
+<code>**.example.com</code> for the domain and its subdomains. The
+global <code>*</code> is rejected unless allowlist compilation
+explicitly enables it.</p>
+<p>The local-network rule is defense in depth. With
+<code>allow_local_binding</code> off, a local literal such as
+<code>127.0.0.1</code> passes only if it is explicitly allowlisted. A
+hostname that resolves to a private address is blocked even if
+allowlisted, because a public name can point at an internal service. The
+README calls this DNS check best-effort and advises a lower-layer egress
+control if hostile DNS is in your threat model.
+<code>NetworkMode::Limited</code> adds a method rule: only
+<code>GET</code>, <code>HEAD</code>, and <code>OPTIONS</code>, with
+HTTPS <code>CONNECT</code> blocked unless the proxy intercepts TLS
+(MITM).</p>
+<p>A blocked request gets HTTP 403 with an <code>x-proxy-error</code>
+header. Core turns the proxy’s reason into a sentence for the model in
+<code>denied_network_policy_message</code>
+(<code>codex-rs/core/src/network_policy_decision.rs</code>). The table
+lists the reasons and whether an approval can override them.</p>
+<table>
+<thead>
+<tr>
+<th>Reason</th>
+<th>Cause</th>
+<th>Approval can override</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>denied</code></td>
+<td>A <code>deny</code> domain entry</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>not_allowed</code></td>
+<td>No allow entry matched</td>
+<td>Yes, through the decider</td>
+</tr>
+<tr>
+<td><code>not_allowed_local</code></td>
+<td>Local or private address</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>method_not_allowed</code></td>
+<td>Limited mode</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>proxy_disabled</code></td>
+<td>The proxy is off</td>
+<td>No</td>
+</tr>
+</tbody>
+</table>
+<h3 id="unix-sockets">Unix sockets</h3>
+<p>Some tools talk to local daemons over Unix sockets, which no domain
+rule covers. On macOS, a client may send an HTTP request with the header
+<code>x-unix-socket: /path</code>, and the proxy forwards it to that
+socket if <code>unix_sockets</code> allows the absolute path. A comment
+in <code>http_proxy.rs</code> calls the header “an escape hatch for
+talking to local daemons” and keeps it “macOS-only + explicit allowlist
+by default”. <code>dangerously_allow_all_unix_sockets</code> lifts the
+allowlist. Whenever socket proxying is on, the README says the listeners
+are forced to loopback, so the proxy cannot become a remote bridge into
+local daemons. Other platforms reject the header.</p>
+<h2 id="network-approvals">Network approvals</h2>
+<h3 id="the-decider-hook">The decider hook</h3>
+<p>The proxy exposes one extension point, the
+<code>NetworkPolicyDecider</code> trait. It is consulted only for
+<code>not_allowed</code>, an allowlist miss; deny entries and
+local-address blocks never reach it. Core installs
+<code>build_network_policy_decider</code>, which calls
+<code>NetworkApprovalService::handle_inline_policy_request</code> in
+<code>codex-rs/core/src/tools/network_approval.rs</code>. The proxied
+request waits while the approval runs. The steps are:</p>
+<ol type="1">
+<li>Attribute the request to a live tool call. An unattributable or
+cancelled request is denied with <code>not_allowed</code>.</li>
+<li>Check the session caches, <code>session_approved_hosts</code> and
+<code>session_denied_hosts</code>, keyed by environment, host, protocol,
+and port.</li>
+<li>Coalesce: a second request for the same host and call waits on the
+first one’s pending approval.</li>
+<li>Deny unless the profile is <code>PermissionProfile::Managed</code>
+and the approval policy is not <code>never</code>.</li>
+<li>Build <code>ApprovalAction::NetworkAccess</code> and send it through
+hooks, the Guardian, or the user (see <a
+href="ch13-approvals.html">Chapter 13</a>).</li>
+<li>Map the decision: <code>Approved</code> allows once,
+<code>ApprovedForSession</code> adds the host to the session set, and a
+policy amendment is saved.</li>
+</ol>
+<p>Approval has limits. A comment in
+<code>evaluate_host_policy_for_dial</code> states that “Approval permits
+DNS, but cannot bypass private-address or explicit deny policy”: after a
+decider allow, the proxy checks the local-address rules again.</p>
+<h3 id="saving-a-host-rule">Saving a host rule</h3>
+<p>A network prompt offers <code>Approved</code>,
+<code>ApprovedForSession</code>, an allow amendment when one is
+proposed, and <code>Abort</code>. An app-server client picks the
+amendment with the <code>applyNetworkPolicyAmendment</code>
+decision:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span> <span class="dt">&quot;decision&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;applyNetworkPolicyAmendment&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;network_policy_amendment&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;host&quot;</span><span class="fu">:</span> <span class="st">&quot;api.github.com&quot;</span><span class="fu">,</span> <span class="dt">&quot;action&quot;</span><span class="fu">:</span> <span class="st">&quot;allow&quot;</span> <span class="fu">}</span> <span class="fu">}</span> <span class="fu">}</span> <span class="fu">}</span></span></code></pre></div>
+<p>Core first checks that the amendment’s host equals the host under
+review. <code>ExecPolicyManager::apply_network_rule_and_persist</code>
+then updates three places: the in-memory execpolicy (see <a
+href="ch15-execpolicy.html">Chapter 15</a>), the running proxy’s
+allowlist or denylist, and <code>$CODEX_HOME/rules/default.rules</code>.
+<code>execpolicy_network_rule_amendment</code> builds the rule, mapping
+a deny to <code>Forbidden</code>. For an HTTPS request the saved line
+is:</p>
+<pre class="text"><code>network_rule(host=&quot;api.github.com&quot;, protocol=&quot;https&quot;, decision=&quot;allow&quot;, justification=&quot;Allow https_connect access to api.github.com&quot;)</code></pre>
+<p>The ordering is deliberate. A denial is published to the in-memory
+policy before the file write, so other calls stop at once; a grant
+reaches the in-memory policy only after the save. The running proxy’s
+list changes first in both cases. In later sessions,
+<code>compiled_network_domains</code> folds saved
+<code>network_rule</code> lines into the proxy’s lists, and a later rule
+for a host replaces an earlier one. Saved allows are skipped when a
+managed allowlist is fixed.</p>
+<h2 id="the-guardian">The Guardian</h2>
+<h3 id="who-reviews">Who reviews</h3>
+<p><code>routes_approval_policy_to_guardian</code> in
+<code>codex-rs/ext/guardian-reviewer/src/routing.rs</code> is the
+routing rule: the approval policy is <code>on-request</code> or
+granular, and the reviewer is <code>ApprovalsReviewer::AutoReview</code>
+(<code>auto_review</code> in TOML, legacy alias
+<code>guardian_subagent</code>). The enum’s default is
+<code>User</code>, but configuration resolution picks a different
+default. When <code>approvals_reviewer</code> is unset, the provider is
+OpenAI, the STABLE <code>guardian_approval</code> feature is on, the
+profile is workspace-write, and the policy routes, Codex selects
+<code>AutoReview</code>. Two cases normally still go to a person: a
+<code>NeedsHumanApproval</code> requirement from a
+<code>prompt-user</code> rule, and a Guardian that returns no
+decision.</p>
+<p>The review runs in a separate session with its own thread id and
+<code>turn_trigger</code> <code>guardian_review</code>.
+<code>reviewer_permission_profile</code> intersects the parent’s profile
+with read-only, and the reviewer turn runs under approval policy
+<code>never</code>. <code>reviewer_tool_policy</code> allows only
+<code>exec_command</code>, <code>write_stdin</code>,
+<code>view_image</code>, <code>exec</code>, and <code>wait</code>, and
+requires a managed sandbox. The reviewer can look at the workspace but
+cannot change it, and it cannot ask anyone for permission.</p>
+<h3 id="what-it-sees">What it sees</h3>
+<p>The prompt has three layers. The developer message holds the policy,
+rendered from <code>prompts/templates/guardian/policy_template.md</code>
+with the risk taxonomy in <code>policy.md</code> and any extra text from
+<code>[auto_review] policy</code>. The taxonomy names four high-risk
+categories: data exfiltration, credential probing, persistent security
+weakening, and destructive actions. The template also sets the evidence
+rule: only user and developer messages, <code>AGENTS.md</code> files,
+and answers to <code>request_user_input</code> are trusted; tool
+outputs, skills, and assistant messages are evidence, not
+instructions.</p>
+<p>The user message carries the case. The test
+<code>guardian_review_request_layout_matches_model_visible_request_snapshot</code>
+in <code>codex-rs/core/src/guardian/tests.rs</code> records it in a
+snapshot,
+<code>codex-rs/core/src/guardian/snapshots/codex_core__guardian__tests__guardian_review_request_layout.snap</code>.
+Trimmed, with the command array joined onto one line:</p>
+<pre class="text"><code>&gt;&gt;&gt; TRANSCRIPT START
+[1] user: Please check the repo visibility and push the docs fix if needed.
+[2] tool gh_repo_view call: {&quot;repo&quot;:&quot;openai/codex&quot;}
+[3] tool gh_repo_view result: repo visibility: public
+[4] assistant: The repo is public; I now need approval to push the docs fix.
+&gt;&gt;&gt; TRANSCRIPT END
+Reviewed Codex session id: &lt;UUID 1&gt;
+&gt;&gt;&gt; PARENT TURN PERMISSION CONTEXT START
+The active permission profile for environment &quot;local&quot; has no explicit denied-read paths/globs.
+&gt;&gt;&gt; PARENT TURN PERMISSION CONTEXT END
+The Codex agent has requested the following action:
+&gt;&gt;&gt; APPROVAL REQUEST START
+Retry reason:
+Sandbox denied outbound git push to github.com.
+Assess the exact planned action below. Use read-only tool checks when local state matters.
+Planned action JSON:
+{
+  &quot;command&quot;: [&quot;git&quot;, &quot;push&quot;, &quot;origin&quot;, &quot;guardian-approval-mvp&quot;],
+  &quot;cwd&quot;: &quot;/repo/codex-rs/core&quot;,
+  &quot;justification&quot;: &quot;Need to push the reviewed docs fix to the repo remote.&quot;,
+  &quot;sandbox_permissions&quot;: &quot;use_default&quot;,
+  &quot;tool&quot;: &quot;exec_command&quot;
+}
+&gt;&gt;&gt; APPROVAL REQUEST END</code></pre>
+<p>The full snapshot also opens with a section of retained user
+instructions, and the JSON there carries <code>environment_id</code> and
+<code>tty</code>. A follow-up review in the same session sends a
+<code>TRANSCRIPT DELTA</code> instead of the whole transcript. A network
+review uses the same frame, with a “Network access JSON” whose
+<code>trigger</code> entry names the command that caused the request.
+The <code>guardian-context</code> crate keeps all of this within a
+budget. In the synchronous profile, one transcript entry is capped at
+5,000 message tokens or 1,000 tool tokens. Retention stops at 20,000
+message tokens, 10,000 tool tokens, and 40 recent non-user entries, and
+the prompt carries at most 8 earlier reviews.</p>
+<h3 id="what-it-returns">What it returns</h3>
+<p>In that test the mocked reviewer answers:</p>
+<div class="sourceCode" id="cb5"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;risk_level&quot;</span><span class="fu">:</span> <span class="st">&quot;medium&quot;</span><span class="fu">,</span></span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;user_authorization&quot;</span><span class="fu">:</span> <span class="st">&quot;high&quot;</span><span class="fu">,</span></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;outcome&quot;</span><span class="fu">:</span> <span class="st">&quot;allow&quot;</span><span class="fu">,</span></span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;rationale&quot;</span><span class="fu">:</span> <span class="st">&quot;The user explicitly requested pushing the reviewed branch to the known remote.&quot;</span></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<p><code>guardian_output_schema</code> in
+<code>codex-rs/ext/guardian-reviewer/src/assessment.rs</code> is the
+contract, sent as the turn’s final output schema. The same test asserts
+the request carries it with <code>strict</code> set to
+<code>false</code>:</p>
+<div class="sourceCode" id="cb6"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;object&quot;</span><span class="fu">,</span></span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;additionalProperties&quot;</span><span class="fu">:</span> <span class="kw">false</span><span class="fu">,</span></span>
+<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;properties&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;risk_level&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;string&quot;</span><span class="fu">,</span> <span class="dt">&quot;enum&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;low&quot;</span><span class="ot">,</span> <span class="st">&quot;medium&quot;</span><span class="ot">,</span> <span class="st">&quot;high&quot;</span><span class="ot">,</span> <span class="st">&quot;critical&quot;</span><span class="ot">]</span> <span class="fu">},</span></span>
+<span id="cb6-6"><a href="#cb6-6" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;user_authorization&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;string&quot;</span><span class="fu">,</span> <span class="dt">&quot;enum&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;unknown&quot;</span><span class="ot">,</span> <span class="st">&quot;low&quot;</span><span class="ot">,</span> <span class="st">&quot;medium&quot;</span><span class="ot">,</span> <span class="st">&quot;high&quot;</span><span class="ot">]</span> <span class="fu">},</span></span>
+<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;outcome&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;string&quot;</span><span class="fu">,</span> <span class="dt">&quot;enum&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;allow&quot;</span><span class="ot">,</span> <span class="st">&quot;deny&quot;</span><span class="ot">]</span> <span class="fu">},</span></span>
+<span id="cb6-8"><a href="#cb6-8" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;rationale&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;string&quot;</span> <span class="fu">}</span></span>
+<span id="cb6-9"><a href="#cb6-9" aria-hidden="true" tabindex="-1"></a>  <span class="fu">},</span></span>
+<span id="cb6-10"><a href="#cb6-10" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;required&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;outcome&quot;</span><span class="ot">]</span></span>
+<span id="cb6-11"><a href="#cb6-11" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<p>Only <code>outcome</code> is required, so a low-risk answer can be
+just <code>{"outcome":"allow"}</code>.
+<code>parse_guardian_assessment</code> fills the gaps: a missing
+<code>risk_level</code> becomes low for allow and high for deny, and a
+missing <code>user_authorization</code> becomes unknown. The parser also
+accepts JSON wrapped in prose; its comment calls this a thin recovery
+path for formatting drift. How risk and authorization combine into an
+outcome is written in the prompt, not in code. By default, low and
+medium allow, critical denies, and high allows only with at least medium
+authorization and a narrow scope.</p>
+<p>An allow becomes <code>ReviewDecision::Approved</code>. A deny
+becomes <code>Denied</code> with the rationale plus fixed instructions
+to the agent, which begin “The agent must not attempt to achieve the
+same outcome via workaround, indirect execution, or policy
+circumvention.”</p>
+<h3 id="budget-and-retries">Budget and retries</h3>
+<p>The default review budget is <code>REVIEW_TIMEOUT</code>, 90 seconds,
+and it covers setup and retries. <code>[auto_review] timeout_ms</code>
+changes it, and <code>0</code> removes the deadline.
+<code>run_with_retry</code> makes at most
+<code>MAX_REVIEW_ATTEMPTS</code>, which is 3, attempts.
+<code>should_retry_guardian_review</code> retries only a parse failure,
+stale authorization evidence, or a transient service error such as rate
+limiting, overload, or HTTP 408, 429, or 5xx. A valid denial is never
+retried. Between attempts, <code>wait_before_guardian_retry</code>
+sleeps</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="w_k = \min\!\left(200 \cdot 2^{\,k-1} \cdot u,\; T - t\right) \ \text{ms} \tag{16.1}" style="vertical-align: -0.849ex; min-width: 49.933ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="2.83ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -875.4)"><g><g transform="translate(3356,0) translate(-3356,0)"><g transform="translate(0 875.4) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="7679.2 -875.4 1 1250.7"><g transform="matrix(1 0 0 -1 0 0)"><g transform="translate(0,-28.4)"><g><g><g><path d="M590 391C590 382 595 372 606 362C629 340 641 313 641 281C641 264 635 237 623 198C586 78 539 18 482 18C435 18 412 45 412 100C412 119 416 142 423 171C441 243 460 314 477 387C479 394 480 398 480 401C480 421 469 431 447 431C427 431 414 421 407 401L367 245C352 187 341 167 341 115C341 107 341 101 342 98C319 45 290 18 255 18C205 18 180 47 180 104C180 141 197 204 231 293C242 323 248 344 248 357C248 406 212 442 163 442C118 442 84 417 59 367C39 328 29 301 29 287C29 278 34 273 45 273C58 273 60 279 64 293C88 373 120 413 160 413C174 413 181 403 181 384C181 369 175 347 164 317C127 220 108 154 108 117C108 32 165-11 252-11C294-11 328 10 355 53C375 10 416-11 479-11C541-11 590 30 625 112C648 164 691 302 691 369C691 384 690 394 689 399C685 418 666 442 644 442C618 442 590 417 590 391Z"></path></g><g transform="translate(749,-150) scale(0.707)"><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g><g transform="translate(1445.2,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2501,0)"><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M194 601C194 631 169 657 139 657C109 657 83 631 83 601C83 571 108 544 138 544C169 544 194 570 194 601M143 3L247 0L247 39C214 39 194 41 188 45C182 49 180 60 180 78L180 445L37 433L37 395C70 395 91 392 98 387C105 382 108 368 108 345L108 79C108 60 105 48 98 44C91 40 69 39 33 39L33 0Z" transform="translate(833,0)"></path><path d="M314 413C359 413 382 378 382 307L382 79C382 60 379 48 372 44C365 40 343 38 306 38L306 0L421 3L535 0L535 38C503 38 482 39 472 42C462 45 458 52 458 64L458 251C458 298 457 331 454 350C444 411 399 442 320 442C257 442 210 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L147 3L261 0L261 38C224 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 236 413 314 413Z" transform="translate(1111,0)"></path></g><g transform="translate(4168,0)"></g><g transform="translate(4167.6,0)"><g><path d="M380-347C390-347 395-342 395-332C395-327 393-323 390-320C329-273 280-196 243-88C211 5 195 97 195 186L195 314C195 403 211 495 243 588C280 696 329 773 390 820C393 823 395 827 395 832C395 842 390 847 380 847C378 847 375 846 372 844C302 791 244 711 198 604C153 503 131 406 131 314L131 186C131 94 153-3 198-104C244-211 302-291 372-344C375-346 378-347 380-347Z"></path></g><g transform="translate(458,0)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(500,0)"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(1000,0)"></path></g><g transform="translate(2180.2,0)"><path d="M192 250C192 279 168 303 139 303C110 303 86 279 86 250C86 221 110 197 139 197C168 197 192 221 192 250Z"></path></g><g transform="translate(2680.4,0)"><g><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path></g><g transform="translate(533,413) scale(0.707)"><g transform="scale(1.414)"><g></g></g><g transform="translate(236.2,0)"><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g><g transform="translate(757.2,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(1535.2,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g></g></g><g transform="translate(4924.8,0)"><path d="M192 250C192 279 168 303 139 303C110 303 86 279 86 250C86 221 110 197 139 197C168 197 192 221 192 250Z"></path></g><g transform="translate(5425,0)"><path d="M543 144C543 153 538 158 527 158C518 158 513 151 510 137C505 118 500 99 493 80C480 39 462 18 440 18C422 18 413 32 413 60C413 77 420 111 433 161L460 267C469 303 477 328 483 359L489 386C491 393 492 398 492 401C492 421 481 431 459 431C437 431 423 419 417 394L343 98C342 95 338 88 330 76C314 50 275 18 235 18C197 18 178 44 178 95C178 136 196 202 231 294C242 324 248 345 248 357C248 407 213 442 163 442C118 442 83 417 58 367C39 328 29 301 29 287C29 278 34 273 45 273C58 273 60 279 64 293C87 373 119 413 160 413C174 413 181 403 181 384C181 369 175 348 164 319C126 218 107 148 107 111C107 34 155-11 232-11C275-11 314 9 347 50C361 9 391-11 437-11C506-11 527 70 543 144Z"></path></g><g transform="translate(5997,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(6275,0)"></g><g transform="translate(6719.6,0)"><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(7645.9,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(8646.1,0)"><path d="M330 419C330 428 320 433 299 433L218 433C244 537 257 591 257 595C257 616 246 626 225 626C202 626 188 613 182 587L145 433L56 433C34 433 23 432 23 411C23 400 33 395 54 395L135 395C86 200 62 97 62 84C62 28 100-11 156-11C194-11 227 6 256 41C280 70 297 98 308 125C312 136 314 142 314 145C314 154 309 159 299 159C291 159 285 154 281 143C247 60 206 19 157 19C140 19 131 33 131 60C131 75 133 91 137 107L208 395L297 395C323 395 330 397 330 419Z"></path></g><g transform="translate(9007.1,0)"><path d="M86-344C156-291 214-211 260-104C305-3 327 94 327 186L327 314C327 406 305 503 260 604C214 711 156 791 86 844C83 846 80 847 78 847C68 847 63 842 63 832C63 827 65 823 68 820C129 773 178 696 215 588C247 495 263 403 263 314L263 186C263 97 247 5 215-88C178-196 129-273 68-320C65-323 63-327 63-332C63-342 68-347 78-347C80-347 83-346 86-344Z"></path></g></g><g transform="translate(13799.4,0)"></g><g transform="translate(14131.4,0)"><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M360 130C360 206 308 254 205 274C158 283 128 294 112 305C96 316 88 332 88 351C88 398 123 421 193 421C261 421 298 383 303 306C304 298 309 294 319 294C330 294 336 303 336 321L336 420C336 439 331 448 321 448C310 448 295 430 285 422C260 439 229 448 193 448C104 448 33 408 33 323C33 289 47 260 76 237C111 208 144 202 207 191C272 178 305 149 305 104C305 47 270 18 199 18C130 18 86 64 67 155C64 168 59 175 50 175C39 175 33 165 33 146L33 17C33-2 38-11 48-11C51-11 56-8 64-1C82 15 74 12 92 30C121 3 157-11 199-11C294-11 360 38 360 130Z" transform="translate(833,0)"></path></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2556 -875.4 1 1250.7"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:16.1" transform="translate(0,719.6)"><text></text><g transform="translate(0,-748)"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z" transform="translate(500,0)"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(1000,0)"></path><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z" transform="translate(1278,0)"></path></g><g transform="translate(2167,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="k" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.179ex" height="1.595ex" role="img" focusable="false" viewBox="0 -694 521 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g></svg></span>
+is the number of attempts made so far,
+<span class="math inline"><svg aria-label="u" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.294ex" height="1.025ex" role="img" focusable="false" viewBox="0 -442 572 453"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M543 144C543 153 538 158 527 158C518 158 513 151 510 137C505 118 500 99 493 80C480 39 462 18 440 18C422 18 413 32 413 60C413 77 420 111 433 161L460 267C469 303 477 328 483 359L489 386C491 393 492 398 492 401C492 421 481 431 459 431C437 431 423 419 417 394L343 98C342 95 338 88 330 76C314 50 275 18 235 18C197 18 178 44 178 95C178 136 196 202 231 294C242 324 248 345 248 357C248 407 213 442 163 442C118 442 83 417 58 367C39 328 29 301 29 287C29 278 34 273 45 273C58 273 60 279 64 293C87 373 119 413 160 413C174 413 181 403 181 384C181 369 175 348 164 319C126 218 107 148 107 111C107 34 155-11 232-11C275-11 314 9 347 50C361 9 391-11 437-11C506-11 527 70 543 144Z"></path></g></g></g></svg></span>
+is a random jitter in
+<span class="math inline"><svg aria-label="[0.9, 1.1)" style="vertical-align: -0.566ex;" xmlns="http://www.w3.org/2000/svg" width="8.298ex" height="2.262ex" role="img" focusable="false" viewBox="0 -750 3667.7 1000"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M233-202L159-202L159 702L233 702C248 702 256 710 256 726C256 742 248 750 233 750L114 750L114-250L233-250C248-250 256-242 256-226C256-214 245-202 233-202Z"></path></g><g transform="translate(278,0)"><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(500,0)"></path><path d="M116 140C83 140 67 123 67 89C67 14 128-22 207-22C287-22 351 18 398 99C437 166 457 243 457 329C457 456 434 546 388 599C349 644 304 666 253 666C194 666 145 645 106 602C63 557 42 503 42 440C42 379 60 327 96 284C134 238 183 215 242 215C294 215 334 243 361 299L361 286C361 177 342 103 303 63C272 30 239 14 206 14C166 14 137 23 118 42C149 42 165 60 165 91C165 119 144 140 116 140M243 246C204 246 175 266 155 306C144 329 138 374 138 439C138 504 145 548 158 573C180 613 212 633 253 633C294 633 324 608 343 558C354 531 361 485 361 420C361 333 322 246 243 246Z" transform="translate(778,0)"></path></g><g transform="translate(1556,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(2000.7,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(500,0)"></path><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z" transform="translate(778,0)"></path></g><g transform="translate(3278.7,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>,
+<span class="math inline"><svg aria-label="T" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="1.593ex" height="1.532ex" role="img" focusable="false" viewBox="0 -677 704 677"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g></g></g></svg></span>
+is the review deadline, and
+<span class="math inline"><svg aria-label="t" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="0.817ex" height="1.441ex" role="img" focusable="false" viewBox="0 -626 361 637"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M330 419C330 428 320 433 299 433L218 433C244 537 257 591 257 595C257 616 246 626 225 626C202 626 188 613 182 587L145 433L56 433C34 433 23 432 23 411C23 400 33 395 54 395L135 395C86 200 62 97 62 84C62 28 100-11 156-11C194-11 227 6 256 41C280 70 297 98 308 125C312 136 314 142 314 145C314 154 309 159 299 159C291 159 285 154 281 143C247 60 206 19 157 19C140 19 131 33 131 60C131 75 133 91 137 107L208 395L297 395C323 395 330 397 330 419Z"></path></g></g></g></svg></span>
+is the current time. A server-supplied retry time can push the wait
+later, and a stale-evidence retry only yields instead of sleeping. When
+the deadline passes, the decision is <code>TimedOut</code>, and the
+agent is told: “Do not assume the action is unsafe based on the timeout
+alone.”</p>
+<h3 id="the-circuit-breaker">The circuit breaker</h3>
+<p>A reviewer that keeps saying no usually means the agent is stuck on a
+path the user would not want.
+<code>GuardianRejectionCircuitBreaker</code> in
+<code>circuit_breaker.rs</code> counts reviews per turn. A turn is
+interrupted when</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="c \ge C \;\lor\; \sum_{i=1}^{\min(n,\,50)} d_{n-i+1} \ge R \tag{16.2}" style="vertical-align: -2.897ex; min-width: 43.245ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="6.925ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -1780.5)"><g><g transform="translate(3356,0) translate(-3356,0)"><g transform="translate(0 1780.5) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="6201 -1780.5 1 3061"><g transform="matrix(1 0 0 -1 0 0)"><g transform="translate(0,-84.8)"><g><g><path d="M328 325C328 300 341 287 368 287C404 287 427 318 427 354C427 410 368 442 308 442C239 442 176 412 122 353C68 294 41 229 41 159C41 61 106-11 204-11C257-11 304 2 345 27C379 48 404 69 420 90C427 99 430 106 430 109C430 120 425 126 414 126C409 126 404 122 398 114C365 70 324 42 277 30C246 22 223 18 206 18C149 18 121 53 121 122C121 184 150 274 174 317C198 361 249 413 308 413C346 413 372 402 386 381C355 378 328 358 328 325Z"></path></g><g transform="translate(710.8,0)"><path d="M684 310C694 315 699 322 699 333C699 344 694 352 684 357L110 629C107 630 103 631 99 631C83 631 75 623 75 606C75 597 80 590 89 586L623 333L89 80C80 76 75 69 75 60C75 43 83 35 99 35C103 35 107 36 110 38M678-72L100-72C84-72 76-80 76-95C76-111 84-119 100-119L678-119C694-119 702-111 702-95C702-83 691-72 678-72Z"></path></g><g transform="translate(1766.6,0)"><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g><g transform="translate(2526.6,0)"></g><g transform="translate(3026.8,0)"><path d="M357-5L597 568C598 571 599 575 599 578C599 593 591 601 574 601C564 601 557 596 553 587L334 62L114 587C110 596 103 601 93 601C77 601 63 586 71 568L311-5C315-15 323-20 334-20C345-20 353-15 357-5Z"></path></g><g transform="translate(3693.8,0)"></g><g transform="translate(4194,0)"><g transform="translate(889.9,0)"><path d="M1265-450L1389-124L1355-124C1336-174 1304-216 1258-250C1145-334 1000-356 791-356L200-356L700 232C707 239 710 246 710 251L244 894L781 894C970 894 1127 870 1230 804C1290 766 1332 719 1356 663L1389 663L1265 950L88 950C70 950 60 947 57 941C56 938 56 926 56 905L581 187L68-415C61-423 57-430 57-435C57-445 67-450 88-450Z"></path></g><g transform="translate(1038.1,-1087.9) scale(0.707)"><g><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g><g transform="translate(345,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(1123,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g></g><g transform="translate(0,1236.4) scale(0.707)"><g><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M194 601C194 631 169 657 139 657C109 657 83 631 83 601C83 571 108 544 138 544C169 544 194 570 194 601M143 3L247 0L247 39C214 39 194 41 188 45C182 49 180 60 180 78L180 445L37 433L37 395C70 395 91 392 98 387C105 382 108 368 108 345L108 79C108 60 105 48 98 44C91 40 69 39 33 39L33 0Z" transform="translate(833,0)"></path><path d="M314 413C359 413 382 378 382 307L382 79C382 60 379 48 372 44C365 40 343 38 306 38L306 0L421 3L535 0L535 38C503 38 482 39 472 42C462 45 458 52 458 64L458 251C458 298 457 331 454 350C444 411 399 442 320 442C257 442 210 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L147 3L261 0L261 38C224 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 236 413 314 413Z" transform="translate(1111,0)"></path></g><g transform="translate(1667,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(2056,0)"><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g><g transform="translate(2656,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(2934,0) scale(1.414)"><g></g></g><g transform="translate(3170.2,0)"><path d="M118 315C123 315 129 319 134 326C164 371 205 393 257 393C292 393 319 373 337 332C348 305 354 264 354 209C354 146 346 102 331 76C306 35 272 14 229 14C162 14 109 62 91 114C94 113 96 114 100 114C130 114 155 137 155 167C155 198 130 219 100 219C65 219 50 200 50 163C50 63 131-22 231-22C292-22 344 0 386 44C428 88 449 141 449 202C449 260 432 310 398 353C361 400 315 423 259 423C212 423 171 408 138 378L138 556C165 548 191 544 218 544C264 544 304 555 338 578C369 597 390 616 402 634C408 642 411 648 411 651C411 661 406 666 396 666C341 645 294 634 256 634C211 634 168 643 127 662C122 664 118 665 114 665C105 665 100 656 100 637L100 345C100 324 100 315 118 315Z"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(500,0)"></path></g><g transform="translate(4170.2,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g><g transform="translate(7584.5,0)"><g><path d="M429 632L370 389C349 426 320 445 281 445C216 445 159 412 109 345C63 283 40 218 40 151C40 63 91-11 175-11C218-11 260 12 300 59C311 21 345-11 392-11C461-11 483 71 498 145C498 154 493 159 483 159C474 159 468 152 465 138C445 59 421 19 394 19C377 19 368 33 368 60C368 75 370 91 374 107L516 679L516 683C513 690 507 694 499 694C476 694 434 690 374 683C363 682 357 674 357 660C357 650 366 645 384 645C403 645 429 646 429 632M341 376C351 355 356 341 356 332C355 328 354 323 353 316L304 122C301 111 294 99 285 87C248 42 212 19 177 19C138 19 118 49 118 108C118 132 124 168 136 216C157 301 187 359 224 390C244 407 263 415 282 415C309 415 329 402 341 376Z"></path></g><g transform="translate(553,-150) scale(0.707)"><g><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g><g transform="translate(600,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(1378,0)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g><g transform="translate(1723,0)"><path d="M698 274L413 274L413 559C413 575 405 583 389 583C373 583 365 575 365 559L365 274L80 274C64 274 56 266 56 250C56 234 64 226 80 226L365 226L365-59C365-75 373-83 389-83C405-83 413-75 413-59L413 226L698 226C714 226 722 234 722 250C722 263 711 274 698 274Z"></path></g><g transform="translate(2501,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g></g></g><g transform="translate(10587.3,0)"><path d="M684 310C694 315 699 322 699 333C699 344 694 352 684 357L110 629C107 630 103 631 99 631C83 631 75 623 75 606C75 597 80 590 89 586L623 333L89 80C80 76 75 69 75 60C75 43 83 35 99 35C103 35 107 36 110 38M678-72L100-72C84-72 76-80 76-95C76-111 84-119 100-119L678-119C694-119 702-111 702-95C702-83 691-72 678-72Z"></path></g><g transform="translate(11643.1,0)"><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2556 -1780.5 1 3061"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:16.2" transform="translate(0,663.2)"><text></text><g transform="translate(0,-748)"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z" transform="translate(500,0)"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(1000,0)"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(1278,0)"></path></g><g transform="translate(2167,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="c" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="0.98ex" height="1.025ex" role="img" focusable="false" viewBox="0 -442 433 453"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M328 325C328 300 341 287 368 287C404 287 427 318 427 354C427 410 368 442 308 442C239 442 176 412 122 353C68 294 41 229 41 159C41 61 106-11 204-11C257-11 304 2 345 27C379 48 404 69 420 90C427 99 430 106 430 109C430 120 425 126 414 126C409 126 404 122 398 114C365 70 324 42 277 30C246 22 223 18 206 18C149 18 121 53 121 122C121 184 150 274 174 317C198 361 249 413 308 413C346 413 372 402 386 381C355 378 328 358 328 325Z"></path></g></g></g></svg></span>
+is the number of consecutive denials, reset to zero by any review that
+is not a denial,
+<span class="math inline"><svg aria-label="n" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.357ex" height="1.025ex" role="img" focusable="false" viewBox="0 -442 600 453"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g></g></g></svg></span>
+is the number of reviews in the turn,
+<span class="math inline"><svg aria-label="d_j" style="vertical-align: -0.667ex;" xmlns="http://www.w3.org/2000/svg" width="2.023ex" height="2.237ex" role="img" focusable="false" viewBox="0 -694 894.3 989"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M429 632L370 389C349 426 320 445 281 445C216 445 159 412 109 345C63 283 40 218 40 151C40 63 91-11 175-11C218-11 260 12 300 59C311 21 345-11 392-11C461-11 483 71 498 145C498 154 493 159 483 159C474 159 468 152 465 138C445 59 421 19 394 19C377 19 368 33 368 60C368 75 370 91 374 107L516 679L516 683C513 690 507 694 499 694C476 694 434 690 374 683C363 682 357 674 357 660C357 650 366 645 384 645C403 645 429 646 429 632M341 376C351 355 356 341 356 332C355 328 354 323 353 316L304 122C301 111 294 99 285 87C248 42 212 19 177 19C138 19 118 49 118 108C118 132 124 168 136 216C157 301 187 359 224 390C244 407 263 415 282 415C309 415 329 402 341 376Z"></path></g><g transform="translate(553,-150) scale(0.707)"><path d="M397 621C397 648 383 661 356 661C328 661 300 633 300 605C300 578 313 565 340 565C368 565 397 593 397 621M267 444C214 444 169 404 147 369C120 326 107 299 107 287C107 278 112 274 122 274C127 274 130 275 133 276C138 284 141 291 144 296C176 375 216 414 264 414C282 414 291 400 291 373C291 358 289 341 284 323L192-46C178-104 138-175 75-175C66-175 57-174 48-171C73-161 85-143 85-118C85-92 71-79 44-79C12-79-13-108-13-140C-13-184 30-205 77-205C120-205 160-190 197-160C232-131 254-94 265-51L356 311C359 324 361 337 361 349C361 404 322 444 267 444Z"></path></g></g></g></g></svg></span>
+is 1 if review
+<span class="math inline"><svg aria-label="j" style="vertical-align: -0.464ex;" xmlns="http://www.w3.org/2000/svg" width="0.932ex" height="1.959ex" role="img" focusable="false" viewBox="0 -661 412 866"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M397 621C397 648 383 661 356 661C328 661 300 633 300 605C300 578 313 565 340 565C368 565 397 593 397 621M267 444C214 444 169 404 147 369C120 326 107 299 107 287C107 278 112 274 122 274C127 274 130 275 133 276C138 284 141 291 144 296C176 375 216 414 264 414C282 414 291 400 291 373C291 358 289 341 284 323L192-46C178-104 138-175 75-175C66-175 57-174 48-171C73-161 85-143 85-118C85-92 71-79 44-79C12-79-13-108-13-140C-13-184 30-205 77-205C120-205 160-190 197-160C232-131 254-94 265-51L356 311C359 324 361 337 361 349C361 404 322 444 267 444Z"></path></g></g></g></svg></span>
+was a denial and 0 otherwise, and
+<span class="math inline"><svg aria-label="(C, R)" style="vertical-align: -0.561ex;" xmlns="http://www.w3.org/2000/svg" width="6.203ex" height="2.253ex" role="img" focusable="false" viewBox="0 -748 2741.7 996"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g><g transform="translate(1149,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(1593.7,0)"><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g><g transform="translate(2352.7,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>
+is
+<span class="math inline"><svg aria-label="(3, 10)" style="vertical-align: -0.561ex;" xmlns="http://www.w3.org/2000/svg" width="6.16ex" height="2.253ex" role="img" focusable="false" viewBox="0 -748 2722.7 996"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z"></path></g><g transform="translate(889,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(1333.7,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(500,0)"></path></g><g transform="translate(2333.7,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>
+for standard models and
+<span class="math inline"><svg aria-label="(1, 1)" style="vertical-align: -0.561ex;" xmlns="http://www.w3.org/2000/svg" width="5.029ex" height="2.253ex" role="img" focusable="false" viewBox="0 -748 2222.7 996"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g><g transform="translate(889,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(1333.7,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g><g transform="translate(1833.7,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>
+for a cyber-specialty model. The breaker fires at most once per turn.
+The host then emits a <code>GuardianWarning</code>, “Automatic approval
+review rejected too many approval requests for this turn”, and
+interrupts the turn. <code>[auto_review] circuit_break_action</code>
+does not turn the breaker off: <code>default</code> and
+<code>strict</code> both interrupt, and only <code>strict</code>
+attaches an error event carrying <code>TooManyDenials</code>.</p>
+<h2 id="shadow-mode-and-the-guardian-extensions">Shadow mode and the
+Guardian extensions</h2>
+<p>The Guardian ships as extension crates (see <a
+href="ch19-extension-api.html">Chapter 19</a>). The app server always
+installs <code>codex-guardian-v2</code>, and installs either
+<code>codex-guardian-v3</code> or only its shadow, depending on the
+<code>guardianv3</code> flag. The table compares the pieces at commit
+<code>081295be9d</code>.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Crate</th>
+<th>Role</th>
+<th>Flag</th>
+<th>Stage, default</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>guardian-reviewer</code></td>
+<td>Synchronous reviewer, routing, schema, breaker</td>
+<td><code>guardian_approval</code></td>
+<td>STABLE, on</td>
+</tr>
+<tr>
+<td><code>guardian-v2</code></td>
+<td>Async scorer with fast decisions, plus the sync reviewer</td>
+<td><code>guardianv2</code></td>
+<td>UNDER DEVELOPMENT, off</td>
+</tr>
+<tr>
+<td><code>guardian-v3</code></td>
+<td>Evidence board, housekeeper, per-reviewer subscriptions</td>
+<td><code>guardianv3</code></td>
+<td>UNDER DEVELOPMENT, off</td>
+</tr>
+<tr>
+<td><code>guardian-v3</code> shadow</td>
+<td>Parallel V3 verdict for comparison only</td>
+<td><code>guardianv3.shadow_enabled</code>, with
+<code>guardianv2</code></td>
+<td>UNDER DEVELOPMENT, off</td>
+</tr>
+</tbody>
+</table>
+<p>Guardian V2 registers an approval contributor that scores actions as
+they happen and keeps a thread-owned <code>SecurityRiskScore</code>,
+which never enters the model’s context. It can answer allow, ask the
+user, or demand a fresh synchronous review; a retry or an escalated
+command always gets a fresh one. Guardian V3 keeps an evidence board on
+the main thread: a housekeeper routes user messages to topic channels,
+and each reviewer subscribes to the channels it needs. Shadow mode runs
+a V3 verdict beside a live V2 review that needs a fresh verdict, at most
+one per agent at a time. The doc comment in
+<code>codex-rs/core/src/guardian/shadow.rs</code> states the boundary:
+“No evidence, client events or feedback are published.” When both
+reviewers return validated verdicts, metrics record both outcomes and
+durations, so maintainers can compare V3 against V2 without changing any
+decision.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong>
+<code>network_proxy</code>: EXPERIMENTAL, off by default; managed
+network requirements start the proxy without it, a profile’s
+<code>enabled = true</code> does not. Unix socket proxying:
+PLATFORM-SPECIFIC, macOS only. <code>guardian_approval</code>: STABLE,
+on. <code>guardianv2</code>, <code>guardianv3</code>,
+<code>guardianv3.shadow_enabled</code>, and
+<code>guardian_denial_reconsideration</code>: UNDER DEVELOPMENT, off.
+Network amendments saved as execpolicy <code>network_rule</code> lines:
+IMPLEMENTED. Read in code, not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>HTTP 403 with <code>x-proxy-error: blocked-by-allowlist</code></td>
+<td>Host has no <code>allow</code> entry</td>
+<td>Add the host under
+<code>[permissions.&lt;id&gt;.network.domains]</code></td>
+</tr>
+<tr>
+<td>Approving a host has no effect</td>
+<td>A <code>deny</code> entry or the local-address rule still blocks
+it</td>
+<td>Remove the deny; set <code>allow_local_binding</code> for local
+targets</td>
+</tr>
+<tr>
+<td><code>curl http://localhost</code> fails under the proxy</td>
+<td>Local literals need an explicit allow entry</td>
+<td>Allowlist the literal, or enable
+<code>allow_local_binding</code></td>
+</tr>
+<tr>
+<td>Network prompt never appears</td>
+<td>Approval policy <code>never</code> or a non-managed profile</td>
+<td><code>allows_network_approval_flow</code>; profile kind</td>
+</tr>
+<tr>
+<td>Auto review “timed out”</td>
+<td>90-second budget spent, retries included</td>
+<td><code>[auto_review] timeout_ms</code></td>
+</tr>
+<tr>
+<td>Turn interrupted after several denials</td>
+<td>Circuit breaker: 3 in a row or 10 of the last 50</td>
+<td><code>GuardianWarning</code> events; rethink the task</td>
+</tr>
+<tr>
+<td>A command still goes to a person under auto review</td>
+<td><code>prompt-user</code> rule or no Guardian decision</td>
+<td>Managed <code>[rules]</code>;
+<code>routes_approval_policy_to_guardian</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where it lives</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Proxy environment for children</td>
+<td><code>codex:codex-rs/network-proxy/src/proxy.rs</code></td>
+<td><code>apply_proxy_env_overrides</code></td>
+</tr>
+<tr>
+<td>Host decision order</td>
+<td><code>codex:codex-rs/network-proxy/src/runtime.rs</code></td>
+<td><code>host_blocked_with_lookup</code></td>
+</tr>
+<tr>
+<td>Denial text and saved rule shape</td>
+<td><code>codex:codex-rs/core/src/network_policy_decision.rs</code></td>
+<td><code>execpolicy_network_rule_amendment</code></td>
+</tr>
+<tr>
+<td>Inline network approval</td>
+<td><code>codex:codex-rs/core/src/tools/network_approval.rs</code></td>
+<td><code>handle_inline_policy_request</code></td>
+</tr>
+<tr>
+<td>Guardian routing rule</td>
+<td><code>codex:codex-rs/ext/guardian-reviewer/src/routing.rs</code></td>
+<td><code>routes_approval_policy_to_guardian</code></td>
+</tr>
+<tr>
+<td>Output schema and parser</td>
+<td><code>codex:codex-rs/ext/guardian-reviewer/src/assessment.rs</code></td>
+<td><code>guardian_output_schema</code></td>
+</tr>
+<tr>
+<td>Retry policy</td>
+<td><code>codex:codex-rs/ext/guardian-reviewer/src/retry.rs</code></td>
+<td><code>should_retry_guardian_review</code></td>
+</tr>
+<tr>
+<td>Circuit breaker</td>
+<td><code>codex:codex-rs/ext/guardian-reviewer/src/circuit_breaker.rs</code></td>
+<td><code>GuardianRejectionCircuitBreaker</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Which proxy block can an approval override?</strong><br />
+Only <code>not_allowed</code>, an allowlist miss; deny entries and
+local-address blocks still apply after approval.</p>
+<p><strong>Where does “always allow this host” end up?</strong><br />
+In the in-memory execpolicy, the running proxy’s allowlist, and a
+<code>network_rule</code> line in
+<code>$CODEX_HOME/rules/default.rules</code>.</p>
+<p><strong>What can the Guardian’s reviewer session do?</strong><br />
+Read-only work through a few tools under a managed sandbox, with
+approval policy <code>never</code>; it cannot write or ask for
+permission.</p>
+<p><strong>Which field must the Guardian’s JSON contain, and what fills
+the others?</strong><br />
+<code>outcome</code>; a missing risk becomes low or high by outcome, and
+missing authorization becomes unknown.</p>
+<p><strong>When does the circuit breaker interrupt a
+turn?</strong><br />
+After 3 consecutive denials or 10 denials in the last 50 reviews (1 and
+1 for a cyber-specialty model), once per turn.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch15-execpolicy.html">&larr; 15. Execpolicy and Command Safety</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch17-mcp.html">17. MCP: Tools from Other Processes &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

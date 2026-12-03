@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>24. Rollouts, State, and Resume | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch23-headless.html">&larr; 23. Headless Codex: exec and the SDKs</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch25-config-auth.html">25. Configuration, Features, and Sign-In &rarr;</a></nav>
+<main>
+<div class="partbanner"><p class="partname">Part VII. Operating Codex</p><p>Where a thread is stored, how configuration and sign-in resolve, and how the project observes, tests, and ships itself.</p></div>
+<h1 id="rollouts-state-and-resume">24. Rollouts, State, and Resume</h1>
+<div class="bigidea">
+<p>Codex stores every thread as an append-only JSON Lines file, the
+rollout, and treats that file as the source of truth. Two SQLite
+databases index and project the rollout so lists and pages are fast. The
+code calls that projection “a rebuildable view” that “must never get
+ahead of canonical history.”</p>
+</div>
+<p>When you quit Codex and later run <code>codex resume</code>, the
+engine has to rebuild the model’s history, the turn settings, and the
+context-window bookkeeping from disk. Everything it needs comes from one
+file per thread. That file is an event log: Codex appends one typed
+record per line and never rewrites an earlier line during normal
+operation. Replaying the log reconstructs the state. This is event
+sourcing, and it shapes every other storage decision in this
+chapter.</p>
+<p>The chapter follows a record from the session to the disk and back.
+It covers where rollout files live, what a line contains, and the single
+writer task that owns each file. It then covers the policy function that
+decides what is durable, the two durable formats and the migration
+between them, and the thread store with its SQLite family. It ends with
+the prompt history file and four lifecycle operations: resume, fork,
+archive, and delete. For the turn loop that produces the records, see <a
+href="ch05-turn-loop.html">Chapter 5</a>; for the compaction records
+that resume replays, see <a href="ch08-compaction.html">Chapter
+8</a>.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch24-persistence.png"
+alt="The session appends items to the local thread store, which filters them and sends them to the rollout recorder; the recorder writes JSONL rollout files, the store upserts thread metadata into state_5.sqlite, and in paginated mode a projector copies the flushed suffix into thread_history_1.sqlite; resume reads the rollout, list views read SQLite, and the TUI writes prompt text to history.jsonl." />
+<figcaption aria-hidden="true">The session appends items to the local
+thread store, which filters them and sends them to the rollout recorder;
+the recorder writes JSONL rollout files, the store upserts thread
+metadata into state_5.sqlite, and in paginated mode a projector copies
+the flushed suffix into thread_history_1.sqlite; resume reads the
+rollout, list views read SQLite, and the TUI writes prompt text to
+history.jsonl.</figcaption>
+</figure>
+<p>Read the green path first.
+<code>Session::persist_rollout_items</code> hands items to the thread
+store, <code>LocalThreadStore</code> drops anything the policy calls
+transient, and <code>RolloutRecorder</code> writes the rest as JSON
+lines under <code>sessions/</code>. That file is what resume and fork
+read. The grey arrows are indexes: the store keeps one row per thread in
+<code>state_5.sqlite</code>, and pickers and the app server list threads
+from it. The dashed purple path exists only for paginated threads, where
+a projector copies each flushed suffix of the rollout into
+<code>thread_history_1.sqlite</code> so clients can page through turns
+and items. The TUI’s prompt recall file, <code>history.jsonl</code>, is
+separate and holds only the text you typed.</p>
+<h2 id="the-rollout-is-an-event-log">The rollout is an event log</h2>
+<h3 id="where-the-files-live">Where the files live</h3>
+<p>All local state sits under <code>CODEX_HOME</code>, which defaults to
+<code>~/.codex</code> (Chapter 25 covers how it resolves).
+<code>precompute_new_rollout_path</code> in
+<code>codex-rs/rollout/src/recorder.rs</code> builds the path from local
+time:
+<code>CODEX_HOME/sessions/&lt;year&gt;/&lt;MM&gt;/&lt;DD&gt;/</code>.
+The file name comes from <code>RolloutFileName::render</code>, which
+produces
+<code>rollout-&lt;YYYY-MM-DDTHH-MM-SS&gt;-&lt;thread_id&gt;.jsonl</code>.
+A reverted thread keeps its thread ID but gets a new immutable file, so
+the name gains a suffix:
+<code>rollout-&lt;timestamp&gt;-&lt;thread_id&gt;_&lt;rollout_id&gt;.jsonl</code>.
+The doc comment on <code>rollout_id_override</code> explains the reason:
+“revert keeps the thread ID stable while creating a new immutable
+rollout file.” Archived files move to a sibling tree,
+<code>archived_sessions</code>.</p>
+<h3 id="one-line-one-item">One line, one item</h3>
+<p>Each line is a <code>RolloutLine</code>: a <code>timestamp</code>, an
+optional <code>ordinal</code>, and one flattened
+<code>RolloutItem</code>. The item serializes with a <code>type</code>
+tag and a <code>payload</code>. This line comes from a test fixture in
+<code>codex-rs/thread-store/src/local/original_history_tests.rs</code>;
+on disk it is one line, wrapped here for width:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span><span class="dt">&quot;timestamp&quot;</span><span class="fu">:</span><span class="st">&quot;2025-01-03T10:00:01Z&quot;</span><span class="fu">,</span><span class="dt">&quot;ordinal&quot;</span><span class="fu">:</span><span class="dv">1</span><span class="fu">,</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span><span class="st">&quot;response_item&quot;</span><span class="fu">,</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a> <span class="dt">&quot;payload&quot;</span><span class="fu">:{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span><span class="st">&quot;message&quot;</span><span class="fu">,</span><span class="dt">&quot;role&quot;</span><span class="fu">:</span><span class="st">&quot;assistant&quot;</span><span class="fu">,</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;content&quot;</span><span class="fu">:</span><span class="ot">[</span><span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span><span class="st">&quot;output_text&quot;</span><span class="fu">,</span><span class="dt">&quot;text&quot;</span><span class="fu">:</span><span class="st">&quot;Original é🙂&quot;</span><span class="fu">}</span><span class="ot">]</span><span class="fu">}}</span></span></code></pre></div>
+<p>A rollout always opens with a <code>session_meta</code> line.
+<code>RolloutRecorder::new_inner</code> fills it with the thread ID, the
+working directory, the originator, the model provider, the base
+instructions, <code>cli_version</code> from
+<code>CARGO_PKG_VERSION</code>, the history mode, and fork lineage. The
+writer adds Git commit, branch, and remote when the working directory is
+inside a repository.</p>
+<p><code>RolloutItem</code> in <code>codex-rs/history/src/lib.rs</code>
+has 13 variants. The table groups them by what they record.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Group</th>
+<th>Variants</th>
+<th>Records</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Header</td>
+<td><code>SessionMeta</code>, <code>DynamicToolsUpdated</code></td>
+<td>Thread identity, tool catalog</td>
+</tr>
+<tr>
+<td>Model history</td>
+<td><code>ResponseItem</code>, <code>Compacted</code></td>
+<td>Items sent to or from the model</td>
+</tr>
+<tr>
+<td>Turn state</td>
+<td><code>TurnContext</code>, <code>TokenUsageRecord</code>,
+<code>WorldState</code>, <code>RetainedContext</code></td>
+<td>Settings and budgets per turn</td>
+</tr>
+<tr>
+<td>Agents and safety</td>
+<td><code>InterAgentCommunication</code>,
+<code>InterAgentCommunicationMetadata</code>,
+<code>SecurityRiskScore</code></td>
+<td>Multi-agent and risk facts</td>
+</tr>
+<tr>
+<td>Events</td>
+<td><code>EventMsg</code>, <code>RealtimeItem</code></td>
+<td>Protocol events, realtime facts</td>
+</tr>
+</tbody>
+</table>
+<p><code>RolloutLine</code> derives <code>Serialize</code> but
+deliberately not <code>Deserialize</code>. Readers must go through
+<code>decode_rollout_line</code> in
+<code>codex-rs/rollout/src/lib.rs</code>, which pulls out
+<code>timestamp</code> and <code>ordinal</code> by hand before decoding
+the item. The doc comment explains why: with
+<code>serde_json/arbitrary_precision</code>, Serde’s flattened-envelope
+buffer cannot replay nested floating-point values. One decoder at the
+persistence boundary keeps resume and SQLite projection reading the same
+bytes the same way.</p>
+<h2 id="the-recorder-one-writer-per-thread">The recorder: one writer per
+thread</h2>
+<h3 id="a-bounded-channel-and-a-single-task">A bounded channel and a
+single task</h3>
+<p><code>RolloutRecorder</code> is an actor with a submission queue. The
+struct holds only a channel sender, a handle to the writer task, and the
+path. <code>new_inner</code> creates
+<code>mpsc::channel::&lt;RolloutCmd&gt;(256)</code> and spawns
+<code>rollout_writer</code>, a Tokio task that owns the file handle. The
+source comment states the goal: when the buffer fills, “the send future
+will yield,” so callers never do blocking I/O on their own thread. The
+command set, from <code>codex-rs/rollout/src/recorder.rs</code>, is
+small:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="kw">enum</span> RolloutCmd <span class="op">{</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>    AddItems(<span class="dt">Vec</span><span class="op">&lt;</span>RolloutItem<span class="op">&gt;</span>)<span class="op">,</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>    ReadUnpersistedSessionMeta <span class="op">{</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>        ack<span class="op">:</span> <span class="pp">oneshot::</span>Sender<span class="op">&lt;</span><span class="dt">Option</span><span class="op">&lt;</span>SessionMeta<span class="op">&gt;&gt;,</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>    Persist <span class="op">{</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>        ack<span class="op">:</span> <span class="pp">oneshot::</span>Sender<span class="op">&lt;</span><span class="pp">std::io::</span><span class="dt">Result</span><span class="op">&lt;</span>()<span class="op">&gt;&gt;,</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Ensure all prior writes are processed; respond when flushed.</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>    Flush <span class="op">{</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>        ack<span class="op">:</span> <span class="pp">oneshot::</span>Sender<span class="op">&lt;</span><span class="pp">std::io::</span><span class="dt">Result</span><span class="op">&lt;</span>()<span class="op">&gt;&gt;,</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a>    Shutdown <span class="op">{</span></span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a>        ack<span class="op">:</span> <span class="pp">oneshot::</span>Sender<span class="op">&lt;</span><span class="pp">std::io::</span><span class="dt">Result</span><span class="op">&lt;</span>()<span class="op">&gt;&gt;,</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a>    Discard <span class="op">{</span></span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a>        ack<span class="op">:</span> <span class="pp">oneshot::</span>Sender<span class="op">&lt;</span>()<span class="op">&gt;,</span></span>
+<span id="cb2-18"><a href="#cb2-18" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb2-19"><a href="#cb2-19" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>Every command except <code>AddItems</code> carries a
+<code>oneshot</code> acknowledgement, so a caller that needs durability
+awaits <code>flush()</code> and gets the I/O result back. Because one
+task processes the queue in order, writes for a thread are totally
+ordered without a mutex on the file.</p>
+<h3 id="deferred-creation">Deferred creation</h3>
+<p>A new thread does not get a file at once. <code>new_inner</code> sets
+<code>deferred_creation: true</code> and keeps the
+<code>SessionMeta</code> in memory, so a thread that never runs a turn
+leaves no empty file behind. <code>AddItems</code> appends to
+<code>pending_items</code> and writes only if the file already exists.
+The first <code>persist()</code> opens the file, writes the
+<code>session_meta</code> line, then drains the pending items in order.
+On Unix the writer also remembers which new date directories it created
+and syncs them during a flush that carries realtime items. A resumed
+thread skips all of this: <code>RolloutRecorderParams::Resume</code>
+opens the existing file for append immediately.</p>
+<p>Failures are handled at two levels. An ordinary I/O error inside
+<code>write_pending_with_recovery</code> drops the file handle, reopens,
+and retries once. If the retry fails, the error goes back through the
+acknowledgement, and the items stay buffered for a later flush. Only an
+error that ends the task is stored by
+<code>RolloutWriterTask::mark_failed</code>, and every later call
+returns that terminal error.</p>
+<h3 id="who-calls-the-recorder">Who calls the recorder</h3>
+<p>The session never touches the recorder directly.
+<code>Session::persist_rollout_items</code> calls
+<code>LiveThread::append_items</code>, which delegates to the thread
+store. In the local store, <code>write_and_project</code> in
+<code>codex-rs/thread-store/src/local/live_writer.rs</code> takes a
+per-thread lock, filters the batch, stamps ordinals, calls
+<code>record_canonical_items</code>, and then awaits
+<code>flush()</code>. For paginated threads it normally projects the
+newly flushed suffix into SQLite after the flush returns. The comment
+beside that step states the invariant: “SQLite is a rebuildable view and
+must never get ahead of canonical history.”</p>
+<h2 id="deciding-what-persists">Deciding what persists</h2>
+<h3 id="one-policy-function">One policy function</h3>
+<p>Live events outnumber durable facts by a wide margin: every streamed
+token is an event.
+<code>persisted_rollout_item(item, history_mode)</code> in
+<code>codex-rs/rollout/src/policy.rs</code> is the single place that
+decides which items survive. It returns <code>None</code> to drop an
+item, a borrowed item to keep it as is, or an owned copy when it must
+rewrite the item first. The match is exhaustive, so adding an
+<code>EventMsg</code> variant fails to compile until someone classifies
+it. This is a policy object at the persistence boundary.</p>
+<p>The rules fall into five groups, summarized in the table.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Category</th>
+<th>Examples</th>
+<th>Durable?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Executive markers</td>
+<td><code>Compacted</code>, <code>TurnContext</code>,
+<code>TokenUsageRecord</code>, <code>SessionMeta</code></td>
+<td>Always</td>
+</tr>
+<tr>
+<td>Model items</td>
+<td><code>ResponseItem</code></td>
+<td>All but <code>CompactionTrigger</code> and <code>Other</code></td>
+</tr>
+<tr>
+<td>Turn boundary events</td>
+<td><code>TurnStarted</code>, <code>TurnComplete</code>,
+<code>TurnAborted</code>, <code>TokenCount</code>,
+<code>ThreadRolledBack</code></td>
+<td>Always</td>
+</tr>
+<tr>
+<td>Display events</td>
+<td><code>UserMessage</code>, <code>AgentMessage</code>,
+<code>PatchApplyEnd</code>, <code>McpToolCallEnd</code></td>
+<td>Legacy mode only</td>
+</tr>
+<tr>
+<td>Transient events</td>
+<td>deltas, begin events, approval requests,
+<code>ExecCommandEnd</code>, <code>Warning</code>,
+<code>Error</code></td>
+<td>Never</td>
+</tr>
+</tbody>
+</table>
+<p><code>RawResponseCompleted</code> is a special case: it persists only
+when it carries a guardian payload. A second filter,
+<code>should_persist_response_item_for_memories</code>, applies a
+stricter rule for the memories feature and excludes developer messages,
+reasoning, and compaction items.</p>
+<h3 id="truncating-large-outputs">Truncating large outputs</h3>
+<p>In paginated mode the policy also keeps <code>ItemCompleted</code>
+events, which carry full tool results. Two caps of 64 KiB keep a single
+noisy command from bloating the file:
+<code>PERSISTED_COMMAND_OUTPUT_MAX_BYTES</code> for command output and
+<code>PERSISTED_MCP_RESULT_MAX_BYTES</code> for MCP results. Command
+output is cut in the middle by <code>truncate_middle_with_marker</code>,
+which keeps the head and tail and inserts a marker line. The kept bytes
+split as follows:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="B = C - |m|, \qquad h = \left\lfloor \frac{B}{2} \right\rfloor, \qquad t = B - h \tag{24.1}" style="vertical-align: -1.877ex; min-width: 58.252ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="4.885ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -1329.5)"><g><g transform="translate(3356,0) translate(-3356,0)"><g transform="translate(0 1329.5) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="9517.8 -1329.5 1 2159"><g transform="matrix(1 0 0 -1 0 0)"><g transform="translate(0,-29.5)"><g><g><path d="M756 543C756 634 666 683 568 683L236 683C213 683 203 682 203 659C203 643 223 644 235 644C265 643 283 641 288 640C293 639 295 636 295 631C295 629 294 623 291 613L159 82C154 60 144 47 129 42C122 40 104 39 73 39C52 39 42 31 42 15C42 5 52 0 73 0L426 0C491 0 551 20 608 59C671 102 703 155 703 217C703 296 638 344 567 358C655 379 756 446 756 543M554 644C623 644 658 612 658 547C658 496 638 454 596 420C554 386 507 370 456 370L317 370L377 610C385 644 385 644 427 644M582 299C596 276 603 253 603 228C603 176 583 131 542 94C501 57 455 39 402 39L267 39C257 39 250 39 246 40C240 40 237 42 237 45C237 46 237 49 238 53C269 180 293 276 309 340L493 340C536 340 565 326 582 299Z"></path></g><g transform="translate(1036.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2092.6,0)"><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g><g transform="translate(3074.8,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(4075,0)"><path d="M139-250C152-250 159-242 159-226L159 726C159 742 152 750 139 750C126 750 119 742 119 726L119-226C119-242 126-250 139-250Z"></path></g><g transform="translate(4353,0)"><path d="M657 442C596 442 543 412 498 353C489 412 451 442 383 442C324 442 273 416 231 363C223 407 188 442 137 442C96 442 66 409 45 344C34 312 29 293 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 66 299C84 375 107 413 134 413C152 413 161 399 161 371C161 358 156 331 145 290L88 63C84 51 79 25 79 19C79-1 90-11 111-11C131-11 145-1 152 19C153 24 160 49 171 92L192 181L222 295C233 318 250 341 272 365C301 397 337 413 380 413C413 413 429 391 429 348C429 335 424 308 414 267L387 153C380 124 364 64 356 32C355 25 354 21 354 19C354-1 365-11 387-11C398-11 406-8 413-1C428 14 429 21 435 48L494 285C497 298 511 321 535 353C565 393 605 413 654 413C687 413 703 391 703 348C703 309 683 236 642 129C633 106 629 87 629 74C629 25 666-11 714-11C759-11 793 14 818 64C838 104 848 131 848 144C848 153 843 158 832 158C825 157 818 148 813 137C791 58 759 18 716 18C703 18 696 28 696 47C696 62 702 84 714 115C755 222 775 295 775 333C775 404 728 442 657 442Z"></path></g><g transform="translate(5231,0)"><path d="M139-250C152-250 159-242 159-226L159 726C159 742 152 750 139 750C126 750 119 742 119 726L119-226C119-242 126-250 139-250Z"></path></g><g transform="translate(5509,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(5787,0)"></g><g transform="translate(7953.7,0)"><path d="M512 138C489 59 457 19 415 19C402 19 395 28 395 47C395 62 401 85 413 116C453 223 473 296 473 335C473 406 427 445 356 445C303 445 257 423 218 380L291 679C289 688 287 694 274 694C241 694 168 685 155 684C140 682 132 675 132 660C132 650 141 645 159 645C180 645 203 646 205 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C107-11 121-1 128 18L168 182C180 231 189 268 196 293C199 300 207 314 220 334C256 388 300 415 353 415C386 415 402 393 402 350C402 309 382 236 342 130C333 107 329 89 329 74C329 26 365-11 413-11C457-11 492 14 517 65C536 105 546 132 546 145C546 154 541 159 530 159C527 159 512 150 512 138Z"></path></g><g transform="translate(8807.4,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(9863.2,0)"><g><path d="M498-738L264-738L264 1269C264 1290 254 1300 233 1300C213 1300 203 1290 203 1269L203-800L498-800C518-800 528-790 528-769C528-753 514-738 498-738Z"></path></g><g transform="translate(555,0)"><g transform="translate(220,676)"><path d="M756 543C756 634 666 683 568 683L236 683C213 683 203 682 203 659C203 643 223 644 235 644C265 643 283 641 288 640C293 639 295 636 295 631C295 629 294 623 291 613L159 82C154 60 144 47 129 42C122 40 104 39 73 39C52 39 42 31 42 15C42 5 52 0 73 0L426 0C491 0 551 20 608 59C671 102 703 155 703 217C703 296 638 344 567 358C655 379 756 446 756 543M554 644C623 644 658 612 658 547C658 496 638 454 596 420C554 386 507 370 456 370L317 370L377 610C385 644 385 644 427 644M582 299C596 276 603 253 603 228C603 176 583 131 542 94C501 57 455 39 402 39L267 39C257 39 250 39 246 40C240 40 237 42 237 45C237 46 237 49 238 53C269 180 293 276 309 340L493 340C536 340 565 326 582 299Z"></path></g><g transform="translate(349.5,-686)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path></g><rect width="959" height="60" x="120" y="220"></rect></g><g transform="translate(1754,0)"><path d="M57-800L352-800L352 1269C352 1290 342 1300 322 1300C301 1300 291 1290 291 1269L291-738L57-738C37-738 27-748 27-769C27-790 37-800 57-800Z"></path></g></g><g transform="translate(12338.9,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(12616.9,0)"></g><g transform="translate(14783.6,0)"><path d="M330 419C330 428 320 433 299 433L218 433C244 537 257 591 257 595C257 616 246 626 225 626C202 626 188 613 182 587L145 433L56 433C34 433 23 432 23 411C23 400 33 395 54 395L135 395C86 200 62 97 62 84C62 28 100-11 156-11C194-11 227 6 256 41C280 70 297 98 308 125C312 136 314 142 314 145C314 154 309 159 299 159C291 159 285 154 281 143C247 60 206 19 157 19C140 19 131 33 131 60C131 75 133 91 137 107L208 395L297 395C323 395 330 397 330 419Z"></path></g><g transform="translate(15422.3,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(16478.1,0)"><path d="M756 543C756 634 666 683 568 683L236 683C213 683 203 682 203 659C203 643 223 644 235 644C265 643 283 641 288 640C293 639 295 636 295 631C295 629 294 623 291 613L159 82C154 60 144 47 129 42C122 40 104 39 73 39C52 39 42 31 42 15C42 5 52 0 73 0L426 0C491 0 551 20 608 59C671 102 703 155 703 217C703 296 638 344 567 358C655 379 756 446 756 543M554 644C623 644 658 612 658 547C658 496 638 454 596 420C554 386 507 370 456 370L317 370L377 610C385 644 385 644 427 644M582 299C596 276 603 253 603 228C603 176 583 131 542 94C501 57 455 39 402 39L267 39C257 39 250 39 246 40C240 40 237 42 237 45C237 46 237 49 238 53C269 180 293 276 309 340L493 340C536 340 565 326 582 299Z"></path></g><g transform="translate(17459.3,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(18459.6,0)"><path d="M512 138C489 59 457 19 415 19C402 19 395 28 395 47C395 62 401 85 413 116C453 223 473 296 473 335C473 406 427 445 356 445C303 445 257 423 218 380L291 679C289 688 287 694 274 694C241 694 168 685 155 684C140 682 132 675 132 660C132 650 141 645 159 645C180 645 203 646 205 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C107-11 121-1 128 18L168 182C180 231 189 268 196 293C199 300 207 314 220 334C256 388 300 415 353 415C386 415 402 393 402 350C402 309 382 236 342 130C333 107 329 89 329 74C329 26 365-11 413-11C457-11 492 14 517 65C536 105 546 132 546 145C546 154 541 159 530 159C527 159 512 150 512 138Z"></path></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2556 -1329.5 1 2159"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:24.1" transform="translate(0,718.5)"><text></text><g transform="translate(0,-748)"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path><path d="M353 677C344 677 336 672 330 663L28 199L28 163L289 163L289 81C289 63 285 51 278 46C271 41 252 39 219 39L194 39L194 0C223 2 269 3 331 3C393 3 439 2 468 0L468 39L443 39C410 39 391 41 384 46C377 51 373 63 373 81L373 163L471 163L471 202L373 202L373 660C373 670 366 677 353 677M295 553L295 202L67 202Z" transform="translate(500,0)"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(1000,0)"></path><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z" transform="translate(1278,0)"></path></g><g transform="translate(2167,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="C = 65{,}536" style="vertical-align: -0.437ex;" xmlns="http://www.w3.org/2000/svg" width="11.022ex" height="2.032ex" role="img" focusable="false" viewBox="0 -705 4871.6 898"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g><g transform="translate(1037.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2093.6,0)"><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z"></path><path d="M118 315C123 315 129 319 134 326C164 371 205 393 257 393C292 393 319 373 337 332C348 305 354 264 354 209C354 146 346 102 331 76C306 35 272 14 229 14C162 14 109 62 91 114C94 113 96 114 100 114C130 114 155 137 155 167C155 198 130 219 100 219C65 219 50 200 50 163C50 63 131-22 231-22C292-22 344 0 386 44C428 88 449 141 449 202C449 260 432 310 398 353C361 400 315 423 259 423C212 423 171 408 138 378L138 556C165 548 191 544 218 544C264 544 304 555 338 578C369 597 390 616 402 634C408 642 411 648 411 651C411 661 406 666 396 666C341 645 294 634 256 634C211 634 168 643 127 662C122 664 118 665 114 665C105 665 100 656 100 637L100 345C100 324 100 315 118 315Z" transform="translate(500,0)"></path><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z" transform="translate(1000,0)"></path><path d="M118 315C123 315 129 319 134 326C164 371 205 393 257 393C292 393 319 373 337 332C348 305 354 264 354 209C354 146 346 102 331 76C306 35 272 14 229 14C162 14 109 62 91 114C94 113 96 114 100 114C130 114 155 137 155 167C155 198 130 219 100 219C65 219 50 200 50 163C50 63 131-22 231-22C292-22 344 0 386 44C428 88 449 141 449 202C449 260 432 310 398 353C361 400 315 423 259 423C212 423 171 408 138 378L138 556C165 548 191 544 218 544C264 544 304 555 338 578C369 597 390 616 402 634C408 642 411 648 411 651C411 661 406 666 396 666C341 645 294 634 256 634C211 634 168 643 127 662C122 664 118 665 114 665C105 665 100 656 100 637L100 345C100 324 100 315 118 315Z" transform="translate(1278,0)"></path><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z" transform="translate(1778,0)"></path><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z" transform="translate(2278,0)"></path></g></g></g></svg></span>
+bytes is the cap,
+<span class="math inline"><svg aria-label="|m| = 50" style="vertical-align: -0.566ex;" xmlns="http://www.w3.org/2000/svg" width="8.524ex" height="2.262ex" role="img" focusable="false" viewBox="0 -750 3767.6 1000"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M139-250C152-250 159-242 159-226L159 726C159 742 152 750 139 750C126 750 119 742 119 726L119-226C119-242 126-250 139-250Z"></path></g><g transform="translate(278,0)"><path d="M657 442C596 442 543 412 498 353C489 412 451 442 383 442C324 442 273 416 231 363C223 407 188 442 137 442C96 442 66 409 45 344C34 312 29 293 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 66 299C84 375 107 413 134 413C152 413 161 399 161 371C161 358 156 331 145 290L88 63C84 51 79 25 79 19C79-1 90-11 111-11C131-11 145-1 152 19C153 24 160 49 171 92L192 181L222 295C233 318 250 341 272 365C301 397 337 413 380 413C413 413 429 391 429 348C429 335 424 308 414 267L387 153C380 124 364 64 356 32C355 25 354 21 354 19C354-1 365-11 387-11C398-11 406-8 413-1C428 14 429 21 435 48L494 285C497 298 511 321 535 353C565 393 605 413 654 413C687 413 703 391 703 348C703 309 683 236 642 129C633 106 629 87 629 74C629 25 666-11 714-11C759-11 793 14 818 64C838 104 848 131 848 144C848 153 843 158 832 158C825 157 818 148 813 137C791 58 759 18 716 18C703 18 696 28 696 47C696 62 702 84 714 115C755 222 775 295 775 333C775 404 728 442 657 442Z"></path></g><g transform="translate(1156,0)"><path d="M139-250C152-250 159-242 159-226L159 726C159 742 152 750 139 750C126 750 119 742 119 726L119-226C119-242 126-250 139-250Z"></path></g><g transform="translate(1711.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2767.6,0)"><path d="M118 315C123 315 129 319 134 326C164 371 205 393 257 393C292 393 319 373 337 332C348 305 354 264 354 209C354 146 346 102 331 76C306 35 272 14 229 14C162 14 109 62 91 114C94 113 96 114 100 114C130 114 155 137 155 167C155 198 130 219 100 219C65 219 50 200 50 163C50 63 131-22 231-22C292-22 344 0 386 44C428 88 449 141 449 202C449 260 432 310 398 353C361 400 315 423 259 423C212 423 171 408 138 378L138 556C165 548 191 544 218 544C264 544 304 555 338 578C369 597 390 616 402 634C408 642 411 648 411 651C411 661 406 666 396 666C341 645 294 634 256 634C211 634 168 643 127 662C122 664 118 665 114 665C105 665 100 656 100 637L100 345C100 324 100 315 118 315Z"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(500,0)"></path></g></g></g></svg></span>
+bytes is the length of the marker
+<code>... command output truncated for persistence ...</code> with its
+two newlines,
+<span class="math inline"><svg aria-label="h" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.303ex" height="1.595ex" role="img" focusable="false" viewBox="0 -694 576 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M512 138C489 59 457 19 415 19C402 19 395 28 395 47C395 62 401 85 413 116C453 223 473 296 473 335C473 406 427 445 356 445C303 445 257 423 218 380L291 679C289 688 287 694 274 694C241 694 168 685 155 684C140 682 132 675 132 660C132 650 141 645 159 645C180 645 203 646 205 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C107-11 121-1 128 18L168 182C180 231 189 268 196 293C199 300 207 314 220 334C256 388 300 415 353 415C386 415 402 393 402 350C402 309 382 236 342 130C333 107 329 89 329 74C329 26 365-11 413-11C457-11 492 14 517 65C536 105 546 132 546 145C546 154 541 159 530 159C527 159 512 150 512 138Z"></path></g></g></g></svg></span>
+is the byte budget for the head, and
+<span class="math inline"><svg aria-label="t" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="0.817ex" height="1.441ex" role="img" focusable="false" viewBox="0 -626 361 637"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M330 419C330 428 320 433 299 433L218 433C244 537 257 591 257 595C257 616 246 626 225 626C202 626 188 613 182 587L145 433L56 433C34 433 23 432 23 411C23 400 33 395 54 395L135 395C86 200 62 97 62 84C62 28 100-11 156-11C194-11 227 6 256 41C280 70 297 98 308 125C312 136 314 142 314 145C314 154 309 159 299 159C291 159 285 154 281 143C247 60 206 19 157 19C140 19 131 33 131 60C131 75 133 91 137 107L208 395L297 395C323 395 330 397 330 419Z"></path></g></g></g></svg></span>
+is the budget for the tail. With these values
+<span class="math inline"><svg aria-label="h = t = 32{,}743" style="vertical-align: -0.437ex;" xmlns="http://www.w3.org/2000/svg" width="14.439ex" height="2.007ex" role="img" focusable="false" viewBox="0 -694 6382.1 887"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M512 138C489 59 457 19 415 19C402 19 395 28 395 47C395 62 401 85 413 116C453 223 473 296 473 335C473 406 427 445 356 445C303 445 257 423 218 380L291 679C289 688 287 694 274 694C241 694 168 685 155 684C140 682 132 675 132 660C132 650 141 645 159 645C180 645 203 646 205 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C107-11 121-1 128 18L168 182C180 231 189 268 196 293C199 300 207 314 220 334C256 388 300 415 353 415C386 415 402 393 402 350C402 309 382 236 342 130C333 107 329 89 329 74C329 26 365-11 413-11C457-11 492 14 517 65C536 105 546 132 546 145C546 154 541 159 530 159C527 159 512 150 512 138Z"></path></g><g transform="translate(853.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(1909.6,0)"><path d="M330 419C330 428 320 433 299 433L218 433C244 537 257 591 257 595C257 616 246 626 225 626C202 626 188 613 182 587L145 433L56 433C34 433 23 432 23 411C23 400 33 395 54 395L135 395C86 200 62 97 62 84C62 28 100-11 156-11C194-11 227 6 256 41C280 70 297 98 308 125C312 136 314 142 314 145C314 154 309 159 299 159C291 159 285 154 281 143C247 60 206 19 157 19C140 19 131 33 131 60C131 75 133 91 137 107L208 395L297 395C323 395 330 397 330 419Z"></path></g><g transform="translate(2548.3,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(3604.1,0)"><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(500,0)"></path><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z" transform="translate(1000,0)"></path><path d="M475 604C482 613 485 626 485 644L243 644C174 644 135 648 128 657C125 660 122 667 120 676L89 676L55 464L88 464C98 520 106 550 112 555C115 558 146 560 205 560L401 560L295 410C214 295 174 171 174 36C174-3 190-22 223-22C256-22 272-3 272 36L272 87C272 239 296 349 343 416Z" transform="translate(1278,0)"></path><path d="M353 677C344 677 336 672 330 663L28 199L28 163L289 163L289 81C289 63 285 51 278 46C271 41 252 39 219 39L194 39L194 0C223 2 269 3 331 3C393 3 439 2 468 0L468 39L443 39C410 39 391 41 384 46C377 51 373 63 373 81L373 163L471 163L471 202L373 202L373 660C373 670 366 677 353 677M295 553L295 202L67 202Z" transform="translate(1778,0)"></path><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z" transform="translate(2278,0)"></path></g></g></g></svg></span>
+bytes. The head boundary rounds down and the tail boundary rounds up to
+the nearest UTF-8 character, so the stored string never exceeds
+<span class="math inline"><svg aria-label="C" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="1.719ex" height="1.645ex" role="img" focusable="false" viewBox="0 -705 760 727"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M148 218C148 346 204 476 267 548C318 607 406 666 505 666C609 666 660 587 660 479C660 470 657 438 657 429C657 420 663 415 676 415C681 415 685 416 688 417C693 424 696 431 698 438L760 691C760 700 755 705 745 705C741 705 735 701 727 692L662 619C623 676 568 705 497 705C442 705 388 692 333 667C222 615 141 533 89 421C63 366 50 310 50 253C50 173 75 108 126 56C177 4 242-22 322-22C401-22 473 7 538 64C565 87 588 115 607 146C634 191 648 222 648 241C648 250 643 255 632 255C623 255 618 251 616 242C595 177 562 125 517 88C460 41 400 17 338 17C218 17 148 98 148 218Z"></path></g></g></g></svg></span>
+and never splits a character. Only the durable copy shrinks; the model
+saw the output under its own truncation rules (see <a
+href="ch10-running-commands.html">Chapter 10</a>).</p>
+<h2 id="two-durable-formats">Two durable formats</h2>
+<h3 id="legacy-and-paginated">Legacy and Paginated</h3>
+<p><code>ThreadHistoryMode</code> in
+<code>codex-rs/protocol/src/protocol.rs</code> has two values.
+<code>Legacy</code> is the Serde default, so an old file with no mode
+reads as legacy. In legacy files, lines carry no <code>ordinal</code>,
+and the display events from the table above stand in for UI items.
+<code>Paginated</code> files stamp a monotonically increasing
+<code>ordinal</code> on every line, starting at 0 or at the fork base,
+and persist <code>ItemCompleted</code> events with typed turn items
+instead of the legacy display events. Ordinals are what make paging
+possible: a client can ask for items after ordinal 4,000 without reading
+the first 4,000 lines.</p>
+<p>The mode is fixed per thread. <code>Session</code> picks it through
+<code>conversation_history.get_history_mode</code>, which returns the
+persisted mode for a resumed thread and the store’s
+<code>default_history_mode()</code> for a new one. The
+<code>ThreadStore</code> trait defaults to <code>Legacy</code> so that
+other stores stay compatible, while <code>LocalThreadStore</code>
+overrides the default to <code>Paginated</code>. A new local thread is
+therefore paginated, and an old one stays legacy until you migrate
+it.</p>
+<h3 id="migrating-old-rollouts">Migrating old rollouts</h3>
+<p><code>codex migrate-rollouts</code> converts legacy files. Without
+<code>--apply</code> it only reports which threads are eligible;
+<code>--thread</code> limits it to given IDs,
+<code>--max-mib-per-second</code> throttles disk traffic, and
+<code>--json</code> prints the per-thread report. The engine behind it
+is <code>codex-rs/thread-store/src/local/rollout_migration.rs</code>.
+Its module comment lists the steps: take the maintenance and writer
+locks, canonicalize into a staged JSONL file, project the staged file
+into SQLite, verify the projection, then publish atomically. The stated
+invariant is that the run always leaves “either the original legacy
+rollout or a recoverable paginated rollout,” with a durable
+<code>.pending</code> journal for recovery after a crash. Migration 0047
+adds <code>rollout_migration_state</code> and
+<code>rollout_migration_skipped_rollouts</code> so a run can resume
+where the last one stopped.</p>
+<p>Two background jobs exist but stay off by default. When a state
+database is available and
+<code>background_paginated_rollout_migration</code> is on, the local
+store runs the same migration at startup. When
+<code>local_thread_store_compression</code> is on, a worker compresses
+rollouts older than 7 days with zstd level 3, runs at most 2 jobs at a
+time, and stops after 5 hours. Resuming a compressed thread first turns
+its <code>.zst</code> file back into plain JSONL, and the append path
+also repairs a missing final newline before it writes.</p>
+<h2 id="the-thread-store-and-sqlite">The thread store and SQLite</h2>
+<h3 id="a-storage-neutral-boundary">A storage-neutral boundary</h3>
+<p><code>ThreadStore</code> in
+<code>codex-rs/thread-store/src/store.rs</code> is the seam between the
+engine and storage. The crate comment says application code “should
+treat <code>ThreadId</code> as the only durable thread handle”; an
+implementation decides whether that ID maps to local files, a remote
+service, or memory. The crate ships <code>LocalThreadStore</code> and
+<code>InMemoryThreadStore</code>. The trait gives default
+implementations for optional capabilities: <code>list_turns</code> and
+<code>list_items</code> return <code>Unsupported</code> unless a store
+overrides them, and <code>LocalThreadStore</code> reports
+<code>supports_paginated_history_lists</code> only when it has a state
+database. This is the strategy pattern with capability probes, and it
+lets the app server (see <a href="ch21-app-server.html">Chapter 21</a>)
+serve the same thread API over either backend.</p>
+<h3 id="seven-databases">Seven databases</h3>
+<p><code>RUNTIME_DBS</code> in <code>codex-rs/state/src/sqlite.rs</code>
+lists seven SQLite files. They sit in <code>CODEX_HOME</code> unless the
+<code>sqlite_home</code> key or <code>CODEX_SQLITE_HOME</code> points
+elsewhere, and <code>logs_2.sqlite</code> follows <code>log_dir</code>
+when you set that key. The table shows each file and what happens when a
+startup check finds corruption.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>File</th>
+<th>Holds</th>
+<th>On corruption</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>state_5.sqlite</code></td>
+<td>Thread index, sections, projects</td>
+<td>Back up, rebuild</td>
+</tr>
+<tr>
+<td><code>logs_2.sqlite</code></td>
+<td>Diagnostic logs</td>
+<td>Back up, rebuild</td>
+</tr>
+<tr>
+<td><code>goals_1.sqlite</code></td>
+<td>Thread goals</td>
+<td>Back up, rebuild</td>
+</tr>
+<tr>
+<td><code>memories_1.sqlite</code>,
+<code>memories_v2_1.sqlite</code></td>
+<td>Memories</td>
+<td>Back up, rebuild</td>
+</tr>
+<tr>
+<td><code>queue_1.sqlite</code></td>
+<td>Queued user submissions</td>
+<td>Back up, rebuild</td>
+</tr>
+<tr>
+<td><code>thread_history_1.sqlite</code></td>
+<td>Turns, items, realtime items</td>
+<td>Unavailable</td>
+</tr>
+</tbody>
+</table>
+<p>At open, the state crate runs a SQLite quick check limited to 100 ms.
+For the six databases marked <code>BackupAndRebuild</code>, a corrupt
+file is preserved under a backup name and a fresh one is created. The
+thread-history database uses <code>RecoveryMode::Unavailable</code>
+instead. That file is a projection of the rollouts, so losing it loses
+no source data; this is an inference from the write path, not a stated
+rationale.</p>
+<p><code>state_5.sqlite</code> carries 64 migrations, from
+<code>0001_threads.sql</code> to
+<code>0064_thread_listing_indexes.sql</code>. The first creates the
+<code>threads</code> table keyed by thread ID, with
+<code>rollout_path</code>, timestamps, source, provider, working
+directory, title, token count, archive flags, and Git fields. The
+history of the directory shows features moving out over time: logs
+dropped in 0023, thread goals in 0034, and memories in 0035, each into
+its own file. Migration 0042 drops the agent-job tables outright,
+because the maintainers removed that feature.</p>
+<p>Every migrator is built by <code>runtime_migrator</code> with
+<code>ignore_missing: true</code>. The doc comment gives the reason: it
+lets “an older Codex binary open a database that has already been
+migrated by a newer binary running in parallel.” Known migrations are
+still checked by checksum, so only the “database is ahead of me” case
+relaxes. This is forward compatibility by additive schema: a new binary
+may add columns and tables, and an old binary ignores what it does not
+know.</p>
+<h2 id="prompt-history">Prompt history</h2>
+<p>The up-arrow recall in the TUI reads
+<code>CODEX_HOME/history.jsonl</code>, one
+<code>{"session_id", "ts", "text"}</code> object per line, written by
+<code>append_entry</code> in
+<code>codex-rs/message-history/src/lib.rs</code>. The file is global
+across threads and holds only text you typed. Each append builds the
+full line first, opens the file in append mode with permissions
+<code>0o600</code> on Unix, and takes an advisory exclusive lock with up
+to 10 tries 100 ms apart. Setting
+<code>[history] persistence = "none"</code> turns writes off.</p>
+<p>When <code>max_bytes</code> is set and the file grows past it,
+<code>enforce_history_limit</code> drops the oldest lines until the file
+fits a lower target, so the next append does not trim again at once:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="T = \max\left(\left\lfloor r\,M \right\rfloor,\ \ell\right) \tag{24.2}" style="vertical-align: -0.566ex; min-width: 34.99ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="2.262ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -750)"><g><g transform="translate(3356,0) translate(-3356,0)"><g transform="translate(0 750) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="4376.8 -750 1 1000"><g transform="matrix(1 0 0 -1 0 0)"><g><g><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g><g transform="translate(981.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2037.6,0)"><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M483 91L483 150L451 150L451 91C451 52 440 32 419 32C399 32 387 57 387 77L387 274C387 309 383 335 376 353C352 412 283 448 213 448C136 448 60 405 60 333C60 300 77 283 110 283C143 283 159 299 159 332C159 361 144 378 113 381C135 406 168 419 211 419C273 419 311 362 311 297L311 264C233 259 174 247 133 228C66 197 32 154 32 97C32 71 42 49 61 32C93 3 137-11 193-11C252-11 294 14 320 65C327 27 355-6 398-6C451-6 483 36 483 91M200 18C154 18 116 52 116 98C116 191 213 231 311 236L311 141C311 74 267 18 200 18Z" transform="translate(833,0)"></path><path d="M418 3C441 4 474 3 516 0L516 38C463 38 443 39 422 67L292 235C335 288 364 324 380 343C408 375 447 392 498 393L498 431C470 429 442 428 414 428C377 428 344 429 315 431L315 393C334 391 344 382 344 366C344 357 339 346 330 334L272 262L198 357C193 364 190 369 190 372C190 385 202 392 225 393L225 431L114 428C88 427 56 428 17 431L17 393C53 393 76 390 86 385C96 380 112 363 134 334L229 210C180 147 150 109 139 96C107 57 65 38 12 38L12 0C49 3 77 4 98 3L195 0L195 38C176 41 167 50 167 65C167 69 168 74 170 79C176 92 203 126 251 183L323 89C334 75 340 65 343 59C343 46 331 39 307 38L307 0Z" transform="translate(1333,0)"></path></g><g transform="translate(4065.2,0)"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><g><path d="M393-202L220-202L220 726C220 742 212 750 197 750C182 750 174 742 174 726L174-250L393-250C408-250 416-242 416-226C416-214 405-202 393-202Z"></path></g><g transform="translate(444,0)"><path d="M436 374C436 416 395 442 351 442C302 442 261 419 227 372C217 411 183 442 136 442C95 442 65 410 44 345C34 312 29 293 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C150 413 159 399 159 371C159 358 154 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 110-11C130-11 143-1 150 19L169 91C180 134 187 162 190 175L221 303C223 311 231 324 244 343C271 381 302 413 351 413C363 413 373 411 382 406C352 397 337 378 337 351C337 325 351 312 378 312C411 312 436 341 436 374Z"></path></g><g transform="translate(895,0)"></g><g transform="translate(1062,0)"><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(2106,0)"><path d="M51-250L270-250L270 726C270 742 262 750 247 750C232 750 224 742 224 726L224-202L51-202C36-202 28-210 28-226C28-242 36-250 51-250Z"></path></g></g><g transform="translate(3105.7,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(3550.3,0)"></g><g transform="translate(3882.3,0)"><path d="M317 392C371 473 398 551 398 624C398 678 377 705 336 705C297 705 260 676 223 617C200 580 182 547 169 517C117 398 91 284 91 176L17 104C13 99 11 95 11 92C11 81 16 75 27 75C31 75 53 95 94 135C108 37 146-12 207-12C244-12 289 11 341 58C357 72 365 82 365 88C365 99 360 104 349 104C346 104 341 101 334 94C282 43 240 18 209 18C172 18 153 59 153 142C153 202 152 195 178 221C227 270 274 327 317 392M337 675C357 675 367 659 367 628C367 521 300 396 165 252C179 331 229 515 262 585C291 645 316 675 337 675Z"></path></g><g transform="translate(4299.3,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2556 -750 1 1000"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:24.2"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path><path d="M353 677C344 677 336 672 330 663L28 199L28 163L289 163L289 81C289 63 285 51 278 46C271 41 252 39 219 39L194 39L194 0C223 2 269 3 331 3C393 3 439 2 468 0L468 39L443 39C410 39 391 41 384 46C377 51 373 63 373 81L373 163L471 163L471 202L373 202L373 660C373 670 366 677 353 677M295 553L295 202L67 202Z" transform="translate(500,0)"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(1000,0)"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(1278,0)"></path></g><g transform="translate(2167,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="T" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="1.593ex" height="1.532ex" role="img" focusable="false" viewBox="0 -677 704 677"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M344 631C344 628 343 621 340 611L208 83C204 68 200 59 197 55C188 44 154 39 94 39C63 39 49 42 49 16C49 5 56 0 69 0C120 0 192 4 235 3L317 2C331 2 386 0 403 0C420 0 428 8 428 24C428 34 416 39 391 39C339 39 309 41 300 46C297 48 295 52 295 58L430 603C433 617 436 626 439 629C443 635 467 638 511 638C566 638 604 634 623 625C642 616 652 595 652 561C652 543 649 517 644 483C642 475 641 469 641 464C641 453 646 447 657 447C666 447 672 456 675 473L702 645C703 650 704 656 704 662C704 672 694 677 673 677L125 677C99 677 97 674 89 655L30 481C27 472 25 466 24 462C24 452 29 447 40 447C48 447 55 455 60 470C85 543 110 588 133 607C159 628 209 638 282 638L321 638C332 638 344 639 344 631Z"></path></g></g></g></svg></span>
+is the target size in bytes,
+<span class="math inline"><svg aria-label="M" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="2.362ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 1044 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g></g></g></svg></span>
+is <code>max_bytes</code>,
+<span class="math inline"><svg aria-label="r = 0.8" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="6.929ex" height="1.557ex" role="img" focusable="false" viewBox="0 -666 3062.6 688"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M436 374C436 416 395 442 351 442C302 442 261 419 227 372C217 411 183 442 136 442C95 442 65 410 44 345C34 312 29 293 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C150 413 159 399 159 371C159 358 154 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 110-11C130-11 143-1 150 19L169 91C180 134 187 162 190 175L221 303C223 311 231 324 244 343C271 381 302 413 351 413C363 413 373 411 382 406C352 397 337 378 337 351C337 325 351 312 378 312C411 312 436 341 436 374Z"></path></g><g transform="translate(728.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(1784.6,0)"><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(500,0)"></path><path d="M250 666C201 666 158 650 122 618C86 586 68 546 68 497C68 456 83 419 113 386C120 378 142 361 179 335C88 288 42 227 42 153C42 100 64 57 107 24C147-7 194-22 249-22C305-22 354-4 395 32C436 68 457 115 457 170C457 216 441 257 408 294C396 307 365 330 316 361C393 402 431 454 431 515C431 606 344 666 250 666M379 515C379 463 348 418 286 381L167 459C136 479 120 505 120 536C120 596 185 633 249 633C318 633 379 584 379 515M250 14C168 14 99 73 99 153C99 220 136 274 210 315L328 240C376 209 400 174 400 134C400 62 325 14 250 14Z" transform="translate(778,0)"></path></g></g></g></svg></span>
+is <code>HISTORY_SOFT_CAP_RATIO</code>, and
+<span class="math inline"><svg aria-label="\ell" style="vertical-align: -0.027ex;" xmlns="http://www.w3.org/2000/svg" width="0.943ex" height="1.622ex" role="img" focusable="false" viewBox="0 -705 417 717"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M317 392C371 473 398 551 398 624C398 678 377 705 336 705C297 705 260 676 223 617C200 580 182 547 169 517C117 398 91 284 91 176L17 104C13 99 11 95 11 92C11 81 16 75 27 75C31 75 53 95 94 135C108 37 146-12 207-12C244-12 289 11 341 58C357 72 365 82 365 88C365 99 360 104 349 104C346 104 341 101 334 94C282 43 240 18 209 18C172 18 153 59 153 142C153 202 152 195 178 221C227 270 274 327 317 392M337 675C357 675 367 659 367 628C367 521 300 396 165 252C179 331 229 515 262 585C291 645 316 675 337 675Z"></path></g></g></g></svg></span>
+is the length of the newest line. The code also clamps
+<span class="math inline"><svg aria-label="\lfloor rM \rfloor" style="vertical-align: -0.566ex;" xmlns="http://www.w3.org/2000/svg" width="5.391ex" height="2.262ex" role="img" focusable="false" viewBox="0 -750 2383 1000"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M393-202L220-202L220 726C220 742 212 750 197 750C182 750 174 742 174 726L174-250L393-250C408-250 416-242 416-226C416-214 405-202 393-202Z"></path></g><g transform="translate(444,0)"><path d="M436 374C436 416 395 442 351 442C302 442 261 419 227 372C217 411 183 442 136 442C95 442 65 410 44 345C34 312 29 293 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C150 413 159 399 159 371C159 358 154 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 110-11C130-11 143-1 150 19L169 91C180 134 187 162 190 175L221 303C223 311 231 324 244 343C271 381 302 413 351 413C363 413 373 411 382 406C352 397 337 378 337 351C337 325 351 312 378 312C411 312 436 341 436 374Z"></path></g><g transform="translate(895,0)"><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(1939,0)"><path d="M51-250L270-250L270 726C270 742 262 750 247 750C232 750 224 742 224 726L224-202L51-202C36-202 28-210 28-226C28-242 36-250 51-250Z"></path></g></g></g></svg></span>
+to the range 1 to
+<span class="math inline"><svg aria-label="M" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="2.362ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 1044 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g></g></g></svg></span>.
+With
+<span class="math inline"><svg aria-label="M = 1{,}000{,}000" style="vertical-align: -0.437ex;" xmlns="http://www.w3.org/2000/svg" width="14.556ex" height="1.982ex" role="img" focusable="false" viewBox="0 -683 6433.6 876"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M594 16C594 5 600 0 613 0L736 3C759 4 840 0 859 0C874 0 882 8 882 24C882 34 872 39 851 39C810 39 790 43 790 52C790 55 792 62 795 75L927 602C932 623 942 636 955 641C961 643 979 644 1008 644C1033 644 1044 645 1044 668C1044 678 1034 683 1013 683L882 683C853 683 853 681 840 662L484 108L408 657C404 682 402 683 373 683L237 683C215 683 204 682 204 660C204 649 215 644 236 644C256 644 297 647 297 631C297 629 296 623 293 613L167 110C158 72 135 49 100 42C75 39 42 43 42 16C42 5 48 0 60 0C78 0 141 3 159 3C178 3 242 0 261 0C276 0 283 8 283 24C283 33 276 38 261 39C219 39 198 52 198 78C198 82 199 89 202 100L332 621L415 26C418 9 424 0 434 0C442 0 450 7 459 20L848 627L712 82C706 60 696 47 681 42C675 40 656 39 625 39C604 39 594 37 594 16Z"></path></g><g transform="translate(1321.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2377.6,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z" transform="translate(500,0)"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(778,0)"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(1278,0)"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(1778,0)"></path><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z" transform="translate(2278,0)"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(2556,0)"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(3056,0)"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(3556,0)"></path></g></g></g></svg></span>,
+a trim cuts the file to at most 800,000 bytes by whole lines, and the
+newest entry always survives.</p>
+<h2 id="resume-fork-archive-and-delete">Resume, fork, archive, and
+delete</h2>
+<p><strong>Resume.</strong> <code>codex resume</code> opens a picker, or
+<code>--last</code> takes the most recent interactive thread. The store
+loads the rollout as <code>InitialHistory::Resumed</code>, and
+<code>Session::reconstruct_history_from_rollout</code> calls
+<code>ContextManager::reconstruct_rollout</code>. That function selects
+the newest usable compaction checkpoint, replays only the items after
+it, and scans backward for the last <code>TurnStarted</code> to recover
+the previous turn’s settings. The result, a
+<code>RolloutReconstruction</code>, holds the model history, the
+retained context, the guardian history, and the context-window IDs. The
+recorder then reopens the same file for append.</p>
+<p><strong>Fork.</strong> A fork copies a prefix of the rollout into a
+new thread with a new ID. <code>fork_prefix_len(items, n)</code> in
+<code>codex-rs/core/src/thread_rollout_truncation.rs</code> cuts before
+user message <code>n</code>, after applying any
+<code>ThreadRolledBack</code> markers so that rolled-back turns do not
+count. If <code>n</code> is out of range, the cut drops only the
+unfinished turn. A second mode, <code>ForkSnapshot::Interrupted</code>,
+keeps every item and closes the unfinished turn in the copy with a
+synthetic <code>TurnAborted</code>. The new <code>SessionMeta</code>
+records <code>forked_from_id</code> and
+<code>forked_from_ordinal_exclusive</code>.</p>
+<p><strong>Archive.</strong> Archiving renames every rollout file the
+thread owns into <code>archived_sessions/</code> and marks the row
+archived in <code>state_5.sqlite</code>. It refuses a thread that has an
+active writer. If a later rename fails,
+<code>restore_rollout_moves</code> undoes the earlier ones, and
+archiving a parent also archives its spawned descendants. Unarchive
+moves the files back into the dated tree, using the date parsed from the
+file name.</p>
+<p><strong>Delete.</strong> <code>codex delete</code> is a hard delete.
+The module comment in <code>delete_thread.rs</code> gives the order:
+rollout files first, then state rows, under one lifecycle lock. A
+preflight rejects a thread that still has attached child threads and,
+when asked, a thread that other rollouts fork from.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong> Paginated
+history as the local default: IMPLEMENTED
+(<code>LocalThreadStore::default_history_mode</code>).
+<code>codex migrate-rollouts</code>: IMPLEMENTED, dry run unless
+<code>--apply</code>.
+<code>background_paginated_rollout_migration</code>: UNDER DEVELOPMENT,
+off by default. <code>local_thread_store_compression</code>: UNDER
+DEVELOPMENT, off by default. <code>sqlite</code>: REMOVED, on by
+default, so SQLite state is no longer optional. Fsync of newly created
+date directories and the <code>0o600</code> history file mode:
+PLATFORM-SPECIFIC (Unix). Read in code, not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A new thread has no file on disk</td>
+<td>Creation is deferred until the first <code>persist()</code></td>
+<td><code>deferred_creation</code> in <code>recorder.rs</code></td>
+</tr>
+<tr>
+<td>Resume misses something you saw live</td>
+<td>The event is transient under the policy</td>
+<td><code>persisted_event_msg</code> in <code>policy.rs</code></td>
+</tr>
+<tr>
+<td>Long command output looks cut after resume</td>
+<td>Paginated cap of 64 KiB</td>
+<td><code>PERSISTED_COMMAND_OUTPUT_MAX_BYTES</code></td>
+</tr>
+<tr>
+<td>Thread list is empty after moving <code>CODEX_HOME</code></td>
+<td>SQLite still lives at the old <code>sqlite_home</code></td>
+<td><code>CODEX_SQLITE_HOME</code>, <code>sqlite_home</code></td>
+</tr>
+<tr>
+<td>Archive fails with “already has an active writer”</td>
+<td>The thread is still loaded with a live recorder</td>
+<td><code>archive_thread.rs</code> writer check</td>
+</tr>
+<tr>
+<td>Fork after a given turn is rejected</td>
+<td>The turn ID is synthetic, from a legacy rollout</td>
+<td><code>truncate_rollout_after_turn_id</code></td>
+</tr>
+<tr>
+<td>Delete is refused</td>
+<td>A child thread is attached, or a fork references it</td>
+<td><code>preflight_delete_threads</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where it lives</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Rollout writer actor</td>
+<td><code>codex:codex-rs/rollout/src/recorder.rs</code></td>
+<td><code>RolloutRecorder</code></td>
+</tr>
+<tr>
+<td>Persistence policy</td>
+<td><code>codex:codex-rs/rollout/src/policy.rs</code></td>
+<td><code>persisted_rollout_item</code></td>
+</tr>
+<tr>
+<td>Rollout item enum</td>
+<td><code>codex:codex-rs/history/src/lib.rs</code></td>
+<td><code>pub enum RolloutItem</code></td>
+</tr>
+<tr>
+<td>Storage seam</td>
+<td><code>codex:codex-rs/thread-store/src/store.rs</code></td>
+<td><code>pub trait ThreadStore</code></td>
+</tr>
+<tr>
+<td>Local write and projection</td>
+<td><code>codex:codex-rs/thread-store/src/local/live_writer.rs</code></td>
+<td><code>write_and_project</code></td>
+</tr>
+<tr>
+<td>Legacy migration</td>
+<td><code>codex:codex-rs/thread-store/src/local/rollout_migration.rs</code></td>
+<td><code>Orchestrates legacy rollout migration</code></td>
+</tr>
+<tr>
+<td>SQLite file list</td>
+<td><code>codex:codex-rs/state/src/sqlite.rs</code></td>
+<td><code>RUNTIME_DBS</code></td>
+</tr>
+<tr>
+<td>Prompt history</td>
+<td><code>codex:codex-rs/message-history/src/lib.rs</code></td>
+<td><code>enforce_history_limit</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Which store is the source of truth for a thread, the rollout
+file or SQLite?</strong><br />
+The rollout; SQLite projections are written only after a flush and can
+be rebuilt.</p>
+<p><strong>Why does a brand-new thread sometimes have no rollout file
+yet?</strong><br />
+The recorder defers creation until <code>persist()</code>, so threads
+without a turn leave no empty files.</p>
+<p><strong>What does <code>persisted_rollout_item</code> do with an
+<code>ExecCommandOutputDelta</code> event?</strong><br />
+It drops it; streaming deltas are transient in both history modes.</p>
+<p><strong>How does a paginated rollout differ from a legacy one on
+disk?</strong><br />
+Every line carries an <code>ordinal</code>, and
+<code>ItemCompleted</code> events replace the legacy display events.</p>
+<p><strong>What lets an older Codex binary open a database that a newer
+binary migrated?</strong><br />
+<code>runtime_migrator</code> sets <code>ignore_missing: true</code>, so
+unknown newer migrations are ignored.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch23-headless.html">&larr; 23. Headless Codex: exec and the SDKs</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch25-config-auth.html">25. Configuration, Features, and Sign-In &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

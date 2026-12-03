@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>28. Glossary | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch27-patterns.html">&larr; 27. Design Patterns in Codex</a><a class="toc" href="index.html">Contents</a><span class="next"></span></nav>
+<main>
+<h1 id="glossary">28. Glossary</h1>
+<div class="bigidea">
+<p>One term, one meaning. These are the terms this book uses, with the
+chapters that explain each. Code identifiers keep their exact
+spelling.</p>
+</div>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Term</th>
+<th>Meaning</th>
+<th>Ch</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>AGENTS.md</code></td>
+<td>A Markdown file of project instructions that Codex finds from the
+repository root to the working directory and adds to the context</td>
+<td>7</td>
+</tr>
+<tr>
+<td>Agent role</td>
+<td>A named configuration for a child agent; it can switch features off
+but never on</td>
+<td>20</td>
+</tr>
+<tr>
+<td><code>apply_patch</code></td>
+<td>Codex’s file-edit tool: a free-form tool with its own patch grammar,
+applied in-process with sandboxed writes</td>
+<td>11</td>
+</tr>
+<tr>
+<td>App server</td>
+<td>The JSON-RPC runtime (<code>codex app-server</code>, crate
+<code>codex-app-server</code>) that hosts threads for every client</td>
+<td>2, 21</td>
+</tr>
+<tr>
+<td>App-server client</td>
+<td>The library (<code>codex-app-server-client</code>) through which the
+terminal UI and <code>codex exec</code> reach the app server in-process
+or remotely</td>
+<td>2, 22</td>
+</tr>
+<tr>
+<td>Approval</td>
+<td>A decision by a hook, the Guardian, or a person to let an action run
+that the policy does not allow on its own</td>
+<td>13</td>
+</tr>
+<tr>
+<td>Approval policy</td>
+<td><code>AskForApproval</code>: <code>on-request</code> (the default),
+granular, <code>never</code>, or the internal <code>untrusted</code>
+that Codex applies only to untrusted projects; when Codex must ask</td>
+<td>13</td>
+</tr>
+<tr>
+<td>Approvals reviewer</td>
+<td>Who answers approvals: <code>user</code> or <code>auto_review</code>
+(the Guardian); unset, it can resolve to <code>auto_review</code></td>
+<td>13, 16</td>
+</tr>
+<tr>
+<td><code>arg0</code> dispatch</td>
+<td>The multicall trick by which the one <code>codex</code> binary acts
+as <code>apply_patch</code>, the Linux sandbox helper, and other
+helpers</td>
+<td>2</td>
+</tr>
+<tr>
+<td>Auto-compaction</td>
+<td>Compaction that the turn loop starts on its own when the token count
+crosses a limit</td>
+<td>8</td>
+</tr>
+<tr>
+<td>Base instructions</td>
+<td>The model’s standing system prompt, sent as the leading
+<code>developer</code> message of the prompt</td>
+<td>6, 7</td>
+</tr>
+<tr>
+<td>Bubblewrap</td>
+<td>The Linux tool (<code>bwrap</code>) that Codex vendors and uses to
+build a filesystem and namespace sandbox</td>
+<td>14</td>
+</tr>
+<tr>
+<td>Cancellation token</td>
+<td>A Tokio <code>CancellationToken</code>; one per task, with child
+tokens for the turn, each sampling request, and each tool call</td>
+<td>5, 27</td>
+</tr>
+<tr>
+<td>Code mode</td>
+<td>A tool mode in which the model writes JavaScript for an
+<code>exec</code> tool that runs in V8 and calls other tools as
+<code>tools.*</code></td>
+<td>12</td>
+</tr>
+<tr>
+<td><code>CODEX_HOME</code></td>
+<td>The directory (by default <code>~/.codex</code>) that holds
+configuration, credentials, rollouts, and state</td>
+<td>24, 25</td>
+</tr>
+<tr>
+<td><code>codex exec</code></td>
+<td>The headless surface: one prompt, an in-process app server, optional
+JSON Lines output</td>
+<td>23</td>
+</tr>
+<tr>
+<td><code>CodexThread</code></td>
+<td>The public handle to one thread; it owns the <code>Session</code>
+and the queue endpoints</td>
+<td>4</td>
+</tr>
+<tr>
+<td>Compaction</td>
+<td>Replacing a long history with a shorter one that keeps recent user
+messages and a summary; local or remote</td>
+<td>8</td>
+</tr>
+<tr>
+<td>Config layer</td>
+<td>One source of configuration with a numeric precedence, from packaged
+defaults to managed settings</td>
+<td>25</td>
+</tr>
+<tr>
+<td>Context window</td>
+<td>The number of tokens a model can read in one request; the budget the
+context manager works within</td>
+<td>7, 8</td>
+</tr>
+<tr>
+<td>Daemon</td>
+<td>A shared app server process on your machine that several terminal
+windows attach to over a Unix socket</td>
+<td>2, 22</td>
+</tr>
+<tr>
+<td>Developer message</td>
+<td>An input item with role <code>developer</code>; how Codex sends base
+instructions and context diffs</td>
+<td>6, 7</td>
+</tr>
+<tr>
+<td>Dynamic tool</td>
+<td>A tool a client defines at runtime; Codex forwards calls to it as a
+server-to-client request</td>
+<td>12</td>
+</tr>
+<tr>
+<td>Elicitation</td>
+<td>A request from an MCP server for input from the user, relayed by
+Codex</td>
+<td>17</td>
+</tr>
+<tr>
+<td>Engine</td>
+<td><code>codex-core</code> and its close relatives: threads, sessions,
+the turn loop, the model client, context, persistence</td>
+<td>1, Part II</td>
+</tr>
+<tr>
+<td>Environment context</td>
+<td>The context section that tells the model its working directory,
+shell, date, and environments</td>
+<td>7</td>
+</tr>
+<tr>
+<td>Event (<code>EventMsg</code>)</td>
+<td>One of 86 typed messages a session emits, such as
+<code>TurnStarted</code> or <code>ExecApprovalRequest</code></td>
+<td>4</td>
+</tr>
+<tr>
+<td>Execpolicy</td>
+<td>Codex’s rule engine for commands: prefix rules that allow, prompt,
+or forbid, with the strictest match winning</td>
+<td>15</td>
+</tr>
+<tr>
+<td><code>exec_command</code></td>
+<td>The shell tool: runs a command, possibly in a long-lived terminal
+session; paired with <code>write_stdin</code></td>
+<td>10</td>
+</tr>
+<tr>
+<td>Experimental API</td>
+<td>App-server methods marked experimental; a client must opt in with
+<code>experimentalApi</code></td>
+<td>21</td>
+</tr>
+<tr>
+<td>Extension</td>
+<td>A crate under <code>codex-rs/ext/</code> that adds tools, context,
+or behavior through the extension registry</td>
+<td>19</td>
+</tr>
+<tr>
+<td>Feature flag</td>
+<td>An entry in <code>codex-rs/features/src/lib.rs</code> with a stage
+and a default; 237 at the pinned commit</td>
+<td>1, 25</td>
+</tr>
+<tr>
+<td>Fork</td>
+<td>A new thread that starts from a copy of another thread’s
+history</td>
+<td>4, 24</td>
+</tr>
+<tr>
+<td>Guardian</td>
+<td>A read-only model reviewer that answers approval requests with an
+outcome, a risk level, and a rationale</td>
+<td>16</td>
+</tr>
+<tr>
+<td>Harness</td>
+<td>In this book, the crates that turn model output into safe actions:
+tools, exec, <code>apply_patch</code>, approvals, sandboxes, execpolicy,
+network control</td>
+<td>1</td>
+</tr>
+<tr>
+<td>Hook</td>
+<td>A user-configured command that runs on a turn or tool event; the
+only surface that can block or rewrite a tool call</td>
+<td>18</td>
+</tr>
+<tr>
+<td>Item (<code>TurnItem</code>)</td>
+<td>A typed unit of conversation, such as a user message, agent message,
+reasoning summary, command, or file change</td>
+<td>4</td>
+</tr>
+<tr>
+<td>JSON-RPC</td>
+<td>The request, response, and notification format the app server
+speaks, without the <code>"jsonrpc"</code> field</td>
+<td>21</td>
+</tr>
+<tr>
+<td>Landlock</td>
+<td>A Linux kernel feature that restricts file access; Codex keeps only
+a legacy Landlock mode behind the DEPRECATED
+<code>use_legacy_landlock</code> flag</td>
+<td>14</td>
+</tr>
+<tr>
+<td>MCP</td>
+<td>Model Context Protocol; a standard for tool servers that Codex
+connects to as a client</td>
+<td>17</td>
+</tr>
+<tr>
+<td>Model catalog</td>
+<td>The list of models with their context windows, reasoning levels, and
+tool modes (<code>models.json</code>)</td>
+<td>6</td>
+</tr>
+<tr>
+<td>Model provider</td>
+<td>A configured endpoint and authentication for model requests; Codex
+speaks only the Responses API</td>
+<td>6</td>
+</tr>
+<tr>
+<td>Multi-agent</td>
+<td>Codex’s support for agents that spawn child agents, forming a tree
+of threads</td>
+<td>20</td>
+</tr>
+<tr>
+<td>Network proxy</td>
+<td>The local proxy that mediates a sandboxed command’s outbound traffic
+under allow and deny rules</td>
+<td>16</td>
+</tr>
+<tr>
+<td><code>Op</code></td>
+<td>One of 36 submission commands a client sends to a session, such as
+<code>Interrupt</code> or <code>ExecApproval</code></td>
+<td>4</td>
+</tr>
+<tr>
+<td>Permission profile</td>
+<td>A named set of filesystem and network permissions, such as read-only
+or workspace-write</td>
+<td>13</td>
+</tr>
+<tr>
+<td>Plugin</td>
+<td>A bundle of skills, MCP servers, apps, and hooks installed from a
+marketplace</td>
+<td>18</td>
+</tr>
+<tr>
+<td>Prefix rule</td>
+<td>An execpolicy rule that matches commands by their leading words</td>
+<td>15</td>
+</tr>
+<tr>
+<td>Prompt cache</td>
+<td>Provider-side reuse of a request’s unchanged leading tokens; why
+Codex keeps the prompt prefix stable</td>
+<td>6, 7</td>
+</tr>
+<tr>
+<td>Protected path</td>
+<td>A location inside a writable root that the sandbox keeps read-only,
+such as <code>.git</code></td>
+<td>13, 14</td>
+</tr>
+<tr>
+<td>Remote control</td>
+<td>A mode in which a local app server connects out to a relay so
+another device can drive it</td>
+<td>21</td>
+</tr>
+<tr>
+<td><code>requirements.toml</code></td>
+<td>A separate stack of administrator constraints that bounds what
+configuration may set</td>
+<td>25</td>
+</tr>
+<tr>
+<td>Responses API</td>
+<td>The OpenAI model API that Codex speaks, over HTTP with server-sent
+events or over WebSocket</td>
+<td>6</td>
+</tr>
+<tr>
+<td>Responses Lite</td>
+<td>A catalog setting under which tools travel as an input item rather
+than a <code>tools</code> array</td>
+<td>6, 12</td>
+</tr>
+<tr>
+<td>Resume</td>
+<td>Rebuilding a thread’s history from its rollout so the conversation
+can continue</td>
+<td>24</td>
+</tr>
+<tr>
+<td>Rollout</td>
+<td>A thread’s append-only JSON Lines log of items and events under
+<code>CODEX_HOME/sessions/</code></td>
+<td>24</td>
+</tr>
+<tr>
+<td>Sampling request</td>
+<td>One call to the model inside a turn</td>
+<td>5, 6</td>
+</tr>
+<tr>
+<td>Sandbox</td>
+<td>The operating-system confinement of a command: Seatbelt on macOS,
+bubblewrap with seccomp on Linux, or a restricted token on Windows</td>
+<td>14</td>
+</tr>
+<tr>
+<td>Seatbelt</td>
+<td>The macOS sandbox, applied through <code>sandbox-exec</code> with a
+generated policy</td>
+<td>14</td>
+</tr>
+<tr>
+<td>Seccomp</td>
+<td>A Linux kernel filter on system calls; used to block network access
+in the sandbox</td>
+<td>14</td>
+</tr>
+<tr>
+<td>Server request</td>
+<td>One of eight requests the app server sends to a client, such as an
+approval, and waits for</td>
+<td>21</td>
+</tr>
+<tr>
+<td>Session</td>
+<td>The in-memory engine state that serves one thread, with its own
+submission loop</td>
+<td>4</td>
+</tr>
+<tr>
+<td>Skill</td>
+<td>A folder with a <code>SKILL.md</code> file whose name and
+description enter the context and whose body loads on selection</td>
+<td>18</td>
+</tr>
+<tr>
+<td>Steering</td>
+<td>Adding input to a turn that is already running instead of starting a
+new one</td>
+<td>5</td>
+</tr>
+<tr>
+<td>Submission loop</td>
+<td>The one task per session that receives submissions in order; an
+actor</td>
+<td>4</td>
+</tr>
+<tr>
+<td>Surface</td>
+<td>A front end: the terminal UI, <code>codex exec</code>, an SDK, or an
+editor or desktop client</td>
+<td>1</td>
+</tr>
+<tr>
+<td>Task</td>
+<td>The unit of work a session runs, such as a regular turn, a review, a
+compaction, or a user shell command</td>
+<td>5</td>
+</tr>
+<tr>
+<td>Thread</td>
+<td>One conversation, persisted as a rollout</td>
+<td>4</td>
+</tr>
+<tr>
+<td><code>ThreadManager</code></td>
+<td>The registry that creates, resumes, forks, and stops threads</td>
+<td>4</td>
+</tr>
+<tr>
+<td>Token budget</td>
+<td>The share of the context window a thread may fill before Codex
+compacts; also the <code>token_budget</code> flag (UNDER DEVELOPMENT,
+off), which replaces the summary with a fresh-window reset</td>
+<td>8</td>
+</tr>
+<tr>
+<td>Tool</td>
+<td>A capability the model can call, declared by a schema or
+grammar</td>
+<td>9</td>
+</tr>
+<tr>
+<td>Tool handler</td>
+<td>The Rust code that serves one tool</td>
+<td>9</td>
+</tr>
+<tr>
+<td>Tool mode</td>
+<td>Whether the model calls tools directly, through code mode, or only
+through code mode</td>
+<td>9, 12</td>
+</tr>
+<tr>
+<td>Turn</td>
+<td>One user input and every model call and tool call that answers
+it</td>
+<td>3, 5</td>
+</tr>
+<tr>
+<td>Turn context</td>
+<td>The per-turn settings: model, working directory, approval policy,
+sandbox, and tools</td>
+<td>5</td>
+</tr>
+<tr>
+<td>Unified exec</td>
+<td>The process manager behind <code>exec_command</code> that keeps
+long-lived terminal sessions</td>
+<td>10</td>
+</tr>
+<tr>
+<td>World state</td>
+<td>The named context sections that render in full once and as diffs
+afterward</td>
+<td>7</td>
+</tr>
+<tr>
+<td><code>write_stdin</code></td>
+<td>The tool that sends input to, or polls, a running
+<code>exec_command</code> session</td>
+<td>10</td>
+</tr>
+</tbody>
+</table>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch27-patterns.html">&larr; 27. Design Patterns in Codex</a><a class="toc" href="index.html">Contents</a><span class="next"></span></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

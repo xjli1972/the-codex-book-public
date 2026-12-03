@@ -1,0 +1,945 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9. The Tool System | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch08-compaction.html">&larr; 8. Compaction and the Token Budget</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch10-running-commands.html">10. Running Commands &rarr;</a></nav>
+<main>
+<div class="partbanner"><p class="partname">Part III. The Harness</p><p>The tools the model can call, and the machinery that turns a tool call into a command, an edit, or a result.</p></div>
+<h1 id="the-tool-system">9. The Tool System</h1>
+<div class="bigidea">
+<p>Codex rebuilds the list of tools for every sampling request, sends
+their specs to the model, and turns each tool call the model returns
+into one typed <code>ToolCall</code>. A registry dispatches that call
+through hooks and a handler, a single read/write lock decides which
+calls may overlap, and every result goes back to the model as an output
+item with the same <code>call_id</code>.</p>
+</div>
+<p>A tool is the only way the model can act: it can only emit an item
+that names a tool and carries arguments. Everything between that item
+and the output the model reads next is the tool system. It decides which
+tools exist, how each is described, which Rust code serves a call, what
+may run at once, and what the model sees when a call fails.</p>
+<p>This chapter follows that path, traces one <code>exec_command</code>
+call, and lists every handler. <a
+href="ch10-running-commands.html">Chapter 10</a> then opens up
+<code>exec_command</code> itself.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch09-tool-pipeline.png"
+alt="One tool call crosses four lanes: the turn loop receives a function call item, the router builds a ToolCall and admits it through a read/write lock, the registry checks the name and payload kind and runs PreToolUse hooks, the handler runs the command through the ToolOrchestrator, PostToolUse hooks may replace the result, and the turn loop records a function_call_output item for the next sampling request." />
+<figcaption aria-hidden="true">One tool call crosses four lanes: the
+turn loop receives a function call item, the router builds a ToolCall
+and admits it through a read/write lock, the registry checks the name
+and payload kind and runs PreToolUse hooks, the handler runs the command
+through the ToolOrchestrator, PostToolUse hooks may replace the result,
+and the turn loop records a function_call_output item for the next
+sampling request.</figcaption>
+</figure>
+<p>The turn loop sees a finished <code>function_call</code> item and
+hands it to <code>ToolRouter::build_tool_call</code>, which produces a
+<code>ToolCall</code>. <code>ToolCallRuntime</code> spawns a task that
+waits for the read side of a shared lock, or the write side if the tool
+must run alone. The registry checks the call, and
+<code>PreToolUse</code> hooks may block it or rewrite its input. A shell
+handler goes through the <code>ToolOrchestrator</code> for approval,
+sandbox choice, and retry. <code>PostToolUse</code> hooks see the
+result, which becomes an output item for the next sampling request.
+Every red box can end the call early, and an early end still produces an
+output item.</p>
+<h2 id="what-the-model-is-offered">What the model is offered</h2>
+<h3 id="a-new-plan-for-every-sampling-request">A new plan for every
+sampling request</h3>
+<p>Before each sampling request, which the code calls a step,
+<code>Session::capture_step_context_inner</code> reaches
+<code>build_tool_router</code> in
+<code>codex-rs/core/src/tools/spec_plan.rs</code>. The doc comment on
+<code>StepContext</code> describes it as “Request-scoped state that may
+change between model sampling requests.” The tool list is part of that
+state, because its inputs can change mid-turn: the model, Model Context
+Protocol (MCP) servers that finish starting, the attached environments,
+and client tools.</p>
+<p><code>build_tool_router</code> fills a fresh
+<code>ToolRegistry</code> in a fixed order: core tools through
+<code>add_core_tool_sources</code>, then MCP tools, extension tools,
+client-supplied dynamic tools, and finally hosted specs that only the
+provider executes. <code>finalize_tool_router</code> then removes tools
+that clash with reserved names, adds <code>tool_search</code> when the
+model supports search and some tool is deferred, registers the code-mode
+tools when that mode is on, and returns a <code>ToolRouter</code>.
+Caches such as <code>ToolSearchHandlerCache</code> reduce the repeated
+work.</p>
+<h3 id="the-conditions-that-add-a-core-tool">The conditions that add a
+core tool</h3>
+<p>Each core tool has its own condition. <code>add_shell_tools</code> in
+<code>spec_plan.rs</code> reads two feature flags and one model
+field:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> <span class="op">!</span>features<span class="op">.</span>enabled(<span class="pp">Feature::</span>ShellTool)</span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>    <span class="op">||</span> <span class="pp">matches!</span>(context<span class="op">.</span>model_info<span class="op">.</span>shell_type<span class="op">,</span> <span class="pp">ConfigShellToolType::</span>Disabled)</span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="op">{</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span><span class="op">;</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> context<span class="op">.</span>tool_policy<span class="op">.</span>require_unified_exec <span class="op">&amp;&amp;</span> <span class="op">!</span>features<span class="op">.</span>enabled(<span class="pp">Feature::</span>UnifiedExec) <span class="op">{</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span><span class="op">;</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a><span class="co">// ...</span></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> features<span class="op">.</span>enabled(<span class="pp">Feature::</span>UnifiedExec) <span class="op">{</span></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>    registry<span class="op">.</span>add(<span class="pp">ExecCommandHandler::</span>new(options))<span class="op">;</span></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>    registry<span class="op">.</span>add(WriteStdinHandler)<span class="op">;</span></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a><span class="op">}</span> <span class="cf">else</span> <span class="op">{</span></span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>    <span class="co">// Managed requirements are the only configuration path that can keep</span></span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>    <span class="co">// unified exec disabled. ...</span></span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>    registry<span class="op">.</span>add(<span class="pp">ExecCommandHandler::</span>one_shot(options))<span class="op">;</span></span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>A stricter gate sits above all core tools. When the tool policy sets
+<code>require_managed_sandbox</code> and the thread or any selected
+environment lacks a <code>PermissionProfile::Managed</code> profile,
+<code>add_core_tool_sources</code> returns before registering anything.
+The model then gets no core tools, not even a shell.</p>
+<p>The table lists the main core tools, with each tool’s wire kind and
+the condition in <code>spec_plan.rs</code> that adds it. Registered does
+not mean listed: under code mode, described next, most of them sit
+behind one script tool.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Tool</th>
+<th>Wire kind</th>
+<th>Offered when</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>exec_command</code></td>
+<td>function</td>
+<td><code>shell_tool</code> on, model shell type not disabled</td>
+<td>Run a shell command</td>
+</tr>
+<tr>
+<td><code>write_stdin</code></td>
+<td>function</td>
+<td>as above, plus <code>unified_exec</code> on</td>
+<td>Write to or poll a running command</td>
+</tr>
+<tr>
+<td><code>apply_patch</code></td>
+<td>custom (grammar)</td>
+<td>model sets <code>apply_patch_tool_type</code></td>
+<td>Edit files (Chapter 11)</td>
+</tr>
+<tr>
+<td><code>update_plan</code></td>
+<td>function</td>
+<td><code>[tools.update_plan] enabled = true</code>; off by default</td>
+<td>Publish a step checklist</td>
+</tr>
+<tr>
+<td><code>view_image</code></td>
+<td>function</td>
+<td><code>view_image</code> on</td>
+<td>Load a local image</td>
+</tr>
+<tr>
+<td><code>request_user_input</code></td>
+<td>function</td>
+<td><code>[tools.experimental_request_user_input]</code>; on by
+default</td>
+<td>Ask the user structured questions</td>
+</tr>
+<tr>
+<td>MCP resource tools</td>
+<td>function</td>
+<td>an MCP server is configured, or the mode is
+<code>CodeModeOnly</code></td>
+<td>List and read MCP resources</td>
+</tr>
+<tr>
+<td><code>tool_search</code></td>
+<td>tool_search</td>
+<td>model supports search, a tool is deferred</td>
+<td>Find deferred tools by query</td>
+</tr>
+<tr>
+<td><code>web_search</code></td>
+<td>hosted web_search</td>
+<td>provider supports it, mode not disabled</td>
+<td>Search the web on the server</td>
+</tr>
+</tbody>
+</table>
+<p>Model catalog entries matter too. All 14 models in the bundled
+<code>models-manager/models.json</code> set
+<code>"shell_type": "shell_command"</code> and
+<code>"apply_patch_tool_type": "freeform"</code> (counted for this
+book).</p>
+<h3 id="code-mode-is-the-default-for-most-models">Code mode is the
+default for most models</h3>
+<p>The catalog also sets the tool mode. In the bundled
+<code>models.json</code>, 13 of the 14 models set
+<code>"tool_mode": "code_mode_only"</code> and
+<code>"use_responses_lite": true</code>; only <code>gpt-5.5</code> sets
+no tool mode and runs in <code>Direct</code> mode.
+<code>requested_tool_mode</code> in <code>core/src/tools/mod.rs</code>
+reads the catalog’s <code>tool_mode</code> first, then the
+<code>code_mode_only</code> flag, then <code>code_mode</code>, else
+<code>Direct</code>, so the catalog wins over your flags.
+<code>effective_tool_mode</code> falls back to <code>Direct</code> only
+for plain <code>CodeMode</code> when the code-mode host is unavailable
+and <code>disable_in_process_fallback</code> is not set.</p>
+<p>In <code>CodeModeOnly</code>,
+<code>is_hidden_by_code_mode_only</code> drops every tool that code mode
+can call from the direct list. The model sees the free-form
+<code>exec</code> tool, which takes JavaScript, its <code>wait</code>
+partner, and tools code mode cannot call, such as the
+<code>DirectModelOnly</code> tool <code>request_user_input</code>.
+Inside a script, each hidden tool is a function such as
+<code>await tools.exec_command({...})</code>. A nested call comes back
+to core as an ordinary <code>ToolCall</code> tagged
+<code>ToolCallSource::CodeMode</code>, through the same registry, hooks,
+orchestrator, and sandbox. <a
+href="ch12-code-mode-and-more.html">Chapter 12</a> covers code mode in
+depth.</p>
+<h3 id="exposure-direct-deferred-hidden">Exposure: direct, deferred,
+hidden</h3>
+<p>Each registered tool carries a <code>ToolExposure</code>, defined in
+<code>codex-rs/tools/src/tool_executor.rs</code> with six variants.
+<code>Direct</code> tools go into the initial tool list.
+<code>Deferred</code> tools stay out of the list but can be found
+through <code>tool_search</code>. <code>DirectModelOnly</code> and
+<code>DeferredModelOnly</code> keep a tool away from code mode.
+<code>CodeModeOnly</code> exposes a tool only to code-mode scripts, and
+<code>Hidden</code> keeps a tool dispatchable without showing it.
+<code>apply_mcp_tool_exposure_policy</code> defers MCP tools when the
+model supports search, which keeps a large MCP catalog out of the prompt
+(see <a href="ch17-mcp.html">Chapter 17</a>).</p>
+<h2 id="three-kinds-of-tool-spec">Three kinds of tool spec</h2>
+<p>Tool specs are <code>ToolSpec</code> values from
+<code>codex-rs/tools/src/tool_spec.rs</code>. The enum is internally
+tagged by <code>type</code>, and at this commit it has five variants:
+<code>function</code>, <code>namespace</code>, <code>tool_search</code>,
+<code>web_search</code>, and <code>custom</code>. There is no
+local-shell variant. These five fall into three kinds.</p>
+<p>Where the specs travel depends on the API. For a full Responses model
+they go in the request’s <code>tools</code> array. For a Responses Lite
+model, which is most of the bundled catalog,
+<code>build_responses_request</code> in <code>core/src/client.rs</code>
+sends no <code>tools</code> array; it prepends a developer-role
+<code>AdditionalTools</code> input item instead, and
+<code>create_tools_json_for_responses_lite</code> folds the function and
+free-form tools into one <code>functions</code> namespace.</p>
+<h3 id="function-tools-with-a-json-schema">Function tools with a JSON
+schema</h3>
+<p>A function tool is a <code>ResponsesApiTool</code>: a name, a
+description, a <code>strict</code> flag, an optional
+<code>defer_loading</code>, and a JSON Schema for
+<code>parameters</code>. Its <code>output_schema</code> is
+<code>#[serde(skip)]</code>: it never reaches the API and serves only
+code mode. This is the <code>exec_command</code> spec as the request
+carries it, abridged from <code>create_exec_command_tool</code> in
+<code>core/src/tools/handlers/shell_spec.rs</code>:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;function&quot;</span><span class="fu">,</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;name&quot;</span><span class="fu">:</span> <span class="st">&quot;exec_command&quot;</span><span class="fu">,</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;description&quot;</span><span class="fu">:</span> <span class="st">&quot;Runs a command in a PTY, returning output or a session ID for ongoing interaction.&quot;</span><span class="fu">,</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;strict&quot;</span><span class="fu">:</span> <span class="kw">false</span><span class="fu">,</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;parameters&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;object&quot;</span><span class="fu">,</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;properties&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;cmd&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;string&quot;</span><span class="fu">,</span> <span class="dt">&quot;description&quot;</span><span class="fu">:</span> <span class="st">&quot;Shell command to execute.&quot;</span><span class="fu">},</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;tty&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;boolean&quot;</span><span class="fu">,</span> <span class="dt">&quot;description&quot;</span><span class="fu">:</span> <span class="st">&quot;True allocates a PTY for the command; false or omitted uses plain pipes.&quot;</span><span class="fu">},</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;workdir&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;string&quot;</span><span class="fu">,</span> <span class="dt">&quot;description&quot;</span><span class="fu">:</span> <span class="st">&quot;Working directory for the command. Defaults to the turn cwd.&quot;</span><span class="fu">},</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;yield_time_ms&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;number&quot;</span><span class="fu">,</span> <span class="dt">&quot;description&quot;</span><span class="fu">:</span> <span class="st">&quot;Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms.&quot;</span><span class="fu">}</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a>    <span class="fu">},</span></span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;required&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;cmd&quot;</span><span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;additionalProperties&quot;</span><span class="fu">:</span> <span class="kw">false</span></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a>  <span class="fu">}</span></span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<p>The full schema also has <code>max_output_tokens</code>,
+<code>shell</code>, <code>login</code>,
+<code>sandbox_permissions</code>, <code>justification</code>, and
+<code>prefix_rule</code>. A <code>namespace</code> spec groups functions
+under one name, such as <code>clock</code> for <code>curr_time</code>
+and <code>sleep</code>; plain names fall into the default namespace
+<code>functions</code>.</p>
+<h3 id="free-form-tools-with-a-grammar">Free-form tools with a
+grammar</h3>
+<p>A <code>custom</code> tool is a <code>FreeformTool</code>. Instead of
+a JSON schema it carries a <code>format</code> with a <code>type</code>,
+a <code>syntax</code>, and a <code>definition</code>. For
+<code>apply_patch</code>, the format is <code>"type": "grammar"</code>
+and <code>"syntax": "lark"</code>, and the definition is the Lark
+grammar in <code>core/assets/tools/apply_patch.lark</code>. The model
+then writes the raw patch text, not a JSON string with escaped newlines.
+A call arrives as a <code>custom_tool_call</code> item with an
+<code>input</code> string, and its result goes back as a
+<code>custom_tool_call_output</code>. Code mode’s <code>exec</code> is a
+free-form tool of the same kind.</p>
+<h3 id="hosted-tools">Hosted tools</h3>
+<p>A hosted tool runs on the provider’s side, so Codex sends only
+configuration. At this commit the only hosted spec is
+<code>web_search</code>. <code>create_web_search_tool</code> in
+<code>core/src/tools/hosted_spec.rs</code> maps the configured
+<code>WebSearchMode</code>: <code>Cached</code> sends
+<code>external_web_access: false</code>, <code>Live</code> sends
+<code>true</code>, <code>Indexed</code> adds
+<code>indexed_web_access: true</code>, and <code>Disabled</code> sends
+nothing. <code>hosted_model_tool_specs</code> returns no hosted tools
+when the model uses Responses Lite, because, as its comment says, that
+API “accepts schemas for client-executed tools, not hosted Responses
+tools.” Those models get web search from the client-executed
+<code>web.run</code> extension tool instead, when the provider supports
+search.</p>
+<h2 id="the-router-from-item-to-call">The router: from item to call</h2>
+<p><code>ToolRouter::build_tool_call</code> in
+<code>core/src/tools/router.rs</code> is the single translation point
+between wire items and tool calls. It matches on the
+<code>ResponseItem</code> and returns <code>Ok(Some(ToolCall))</code>
+for three shapes and <code>Ok(None)</code> for everything else. The
+function call arm, trimmed:</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="pp">ResponseItem::</span>FunctionCall <span class="op">{</span> <span class="kw">ref</span> name<span class="op">,</span> <span class="kw">ref</span> namespace<span class="op">,</span> <span class="kw">ref</span> <span class="kw">mut</span> arguments<span class="op">,</span> <span class="kw">ref</span> <span class="kw">mut</span> call_id<span class="op">,</span> <span class="op">..</span> <span class="op">}</span> <span class="op">=&gt;</span> <span class="op">{</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    <span class="kw">let</span> tool_name <span class="op">=</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>        <span class="pp">ToolName::</span>new(namespace<span class="op">.</span>clone()<span class="op">,</span> name<span class="op">.</span>clone())<span class="op">.</span>with_default_namespace()<span class="op">;</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    <span class="co">// ...</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    <span class="cn">Ok</span>(<span class="cn">Some</span>(ToolCall <span class="op">{</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>        tool_name<span class="op">,</span></span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>        call_id<span class="op">:</span> call_id<span class="op">.</span>into()<span class="op">,</span></span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>        payload<span class="op">:</span> <span class="pp">ToolPayload::</span>Function <span class="op">{</span> arguments <span class="op">},</span></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>        encrypted_function_args<span class="op">,</span></span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>        native_call<span class="op">:</span> retain_native_call<span class="op">.</span>then(<span class="op">||</span> <span class="pp">Arc::</span>new(item))<span class="op">,</span></span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span>))</span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>A <code>ToolSearchCall</code> becomes
+<code>ToolPayload::ToolSearch</code> only when its
+<code>execution</code> is <code>"client"</code>; a hosted search call
+returns <code>Ok(None)</code>. A <code>CustomToolCall</code> becomes
+<code>ToolPayload::Custom { input }</code>. Everything else, including
+the <code>local_shell_call</code> item that the protocol still defines,
+is not a tool call.</p>
+<p><code>handle_output_item_done</code> in
+<code>core/src/stream_events_utils.rs</code> acts on the result. For a
+tool call it records the call item in history, queues
+<code>ToolCallRuntime::handle_tool_call</code> as the step’s tool
+future, and marks that the turn needs a follow-up request. <a
+href="ch05-turn-loop.html">Chapter 5</a> describes how the loop drains
+those futures in call order.</p>
+<h2 id="the-registry-and-the-handler-contract">The registry and the
+handler contract</h2>
+<h3 id="there-is-no-toolhandler-trait">There is no
+<code>ToolHandler</code> trait</h3>
+<p>No trait named <code>ToolHandler</code> exists in
+<code>core/src/tools</code> at this commit. The handler contract has two
+layers instead. The shared one is <code>ToolExecutor</code> in
+<code>codex-rs/tools/src/tool_executor.rs</code>, which extensions also
+implement:</p>
+<div class="sourceCode" id="cb4"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">trait</span> ToolExecutor<span class="op">&lt;</span>Input<span class="op">:</span> ToolInput <span class="op">=</span> BorrowedToolCall<span class="op">&gt;:</span> <span class="bu">Send</span> <span class="op">+</span> <span class="bu">Sync</span> <span class="op">{</span></span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> tool_name(<span class="op">&amp;</span><span class="kw">self</span>) <span class="op">-&gt;</span> ToolName<span class="op">;</span></span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> spec(<span class="op">&amp;</span><span class="kw">self</span>) <span class="op">-&gt;</span> ToolSpec<span class="op">;</span></span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> exposure(<span class="op">&amp;</span><span class="kw">self</span>) <span class="op">-&gt;</span> ToolExposure <span class="op">{</span> <span class="pp">ToolExposure::</span>Direct <span class="op">}</span></span>
+<span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> search_info(<span class="op">&amp;</span><span class="kw">self</span>) <span class="op">-&gt;</span> <span class="dt">Option</span><span class="op">&lt;</span>ToolSearchInfo<span class="op">&gt;</span> <span class="op">{</span> <span class="co">/* ... */</span> <span class="op">}</span></span>
+<span id="cb4-6"><a href="#cb4-6" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> supports_parallel_tool_calls(<span class="op">&amp;</span><span class="kw">self</span>) <span class="op">-&gt;</span> <span class="dt">bool</span> <span class="op">{</span> <span class="cn">false</span> <span class="op">}</span></span>
+<span id="cb4-7"><a href="#cb4-7" aria-hidden="true" tabindex="-1"></a>    <span class="co">// ...</span></span>
+<span id="cb4-8"><a href="#cb4-8" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> handle<span class="op">&lt;</span><span class="ot">&#39;a</span><span class="op">&gt;</span>(<span class="op">&amp;</span><span class="ot">&#39;a</span> <span class="kw">self</span><span class="op">,</span> invocation<span class="op">:</span> <span class="pp">Input::</span>Call<span class="op">&lt;</span><span class="ot">&#39;a</span><span class="op">&gt;</span>) <span class="op">-&gt;</span> ToolExecutorFuture<span class="op">&lt;</span><span class="ot">&#39;a</span><span class="op">&gt;;</span></span>
+<span id="cb4-9"><a href="#cb4-9" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>The core layer is
+<code>CoreToolRuntime: ToolExecutor&lt;ToolInvocation&gt;</code> in
+<code>core/src/tools/registry.rs</code>. Its doc comment calls it the
+“Typed runtime contract for locally executed tools.” It adds defaults
+for hooks, telemetry, environments, and cancellation, such as
+<code>matches_kind</code>, which accepts function and tool-search
+payloads. Each handler struct, such as <code>ExecCommandHandler</code>,
+implements both traits, and the book’s term “tool handler” means this
+pair.</p>
+<p><code>ToolInvocation</code>, the input every core handler receives,
+bundles the session, turn, <code>StepContext</code>, cancellation token,
+diff tracker, <code>call_id</code>, tool name, payload, environments,
+and <code>source</code>, which says whether the call came from the model
+or a code-mode script.</p>
+<h3 id="dispatch-step-by-step">Dispatch, step by step</h3>
+<p><code>ToolRegistry</code> stores an
+<code>IndexMap&lt;ToolName, RegisteredTool&gt;</code>. Each entry holds
+the runtime, its exposure for this step, a review policy, and an
+optional per-step spec. <code>dispatch_any_with_state</code> runs every
+call through the same sequence:</p>
+<ol type="1">
+<li>Count the call in the turn state, then look up the tool. An unknown
+name returns <code>unsupported call: {name}</code> to the model.</li>
+<li>Check <code>matches_kind</code>. A payload of the wrong kind is a
+<code>Fatal</code> error.</li>
+<li>Resolve the environments the call targets.</li>
+<li>Run <code>PreToolUse</code> hooks, which can block the call or
+rewrite its input (Chapter 18).</li>
+<li>Run a Guardian review if the tool requires one (multi-agent tools,
+under a Guardian setting).</li>
+<li>Notify lifecycle observers that the tool started, then run
+<code>handle</code>.</li>
+<li>Run <code>PostToolUse</code> hooks, which can replace an accepted
+result with a message to the model.</li>
+</ol>
+<p>Errors follow one rule: the model sees almost all of them. Of the
+four <code>FunctionCallError</code> variants,
+<code>RespondToModel</code>, <code>FailedBeforeExecution</code>, and
+<code>Blocked</code> become an output item carrying the message, through
+<code>ToolCallRuntime::failure_response</code>. Only <code>Fatal</code>
+escapes as <code>CodexErr::Fatal</code> and ends the turn.</p>
+<h2 id="the-orchestrator-approve-sandbox-run-retry">The orchestrator:
+approve, sandbox, run, retry</h2>
+<p>Handlers that start processes or write files hand a typed request and
+a <code>ToolRuntime</code> to <code>ToolOrchestrator::run</code> in
+<code>core/src/tools/orchestrator.rs</code>, which runs a fixed
+sequence.</p>
+<ol type="1">
+<li>Approval. It gets an <code>ExecApprovalRequirement</code> from the
+runtime or the approval policy. <code>Skip</code> runs at once,
+<code>Forbidden</code> rejects, and <code>NeedsApproval</code> asks a
+reviewer or the user.</li>
+<li>First attempt. It selects the platform sandbox unless the request or
+policy bypasses it, and runs the command.</li>
+<li>Retry on denial. If the sandbox denied the command, it may ask again
+and rerun without the sandbox. Under the <code>Never</code> and
+<code>OnRequest</code> policies it returns the denial with the output
+instead, except that <code>OnRequest</code> can still prompt for a
+blocked network host.</li>
+</ol>
+<p>This is a template method with typed strategies:
+<code>exec_command</code> and <code>apply_patch</code> share one flow
+and supply only their own request type and run step. <a
+href="ch13-approvals.html">Chapter 13</a> covers the approval decisions
+and <a href="ch14-sandboxes.html">Chapter 14</a> the sandboxes.</p>
+<h2 id="parallel-calls-through-one-lock">Parallel calls through one
+lock</h2>
+<p>A Direct-mode model may return several tool calls in one response,
+because the turn’s requests set <code>parallel_tool_calls</code> to
+true; Responses Lite requests send false. In code mode, overlap comes
+instead from a script that starts several nested calls, which a per-turn
+code-mode worker admits through its own <code>ToolCallRuntime</code>
+under the same rule. The rule lives in
+<code>core/src/tools/parallel.rs</code> and uses one
+<code>tokio::sync::RwLock&lt;()&gt;</code> per
+<code>ToolCallRuntime</code>. Each call runs in its own spawned task,
+and the task takes a guard before dispatch:</p>
+<div class="sourceCode" id="cb5"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> guard <span class="op">=</span> <span class="cf">if</span> supports_parallel <span class="op">{</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">Either::</span>Left(lock<span class="op">.</span>read()<span class="op">.</span>instrument(<span class="pp">trace_span!</span>(<span class="st">&quot;tool_dispatch.parallel_lock&quot;</span>))<span class="op">.</span><span class="kw">await</span>)</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a><span class="op">}</span> <span class="cf">else</span> <span class="op">{</span></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>    <span class="pp">Either::</span>Right(lock<span class="op">.</span>write()<span class="op">.</span>instrument(<span class="pp">trace_span!</span>(<span class="st">&quot;tool_dispatch.exclusive_lock&quot;</span>))<span class="op">.</span><span class="kw">await</span>)</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a><span class="op">};</span></span></code></pre></div>
+<p>The lock guards no data; it is a readers-writer admission gate for
+work. <code>supports_parallel</code> comes from the handler’s
+<code>supports_parallel_tool_calls</code>, except that
+<code>ToolRegistry</code> forces it false for a <code>Hidden</code>
+tool. The table shows which side each tool takes at this commit.</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Lock side</th>
+<th>Tools</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Read (overlap)</td>
+<td><code>exec_command</code>, <code>write_stdin</code>,
+<code>view_image</code>, <code>tool_search</code>, MCP resource tools,
+<code>curr_time</code>, <code>get_context_remaining</code>,
+<code>list_available_plugins_to_install</code>, dynamic tools, V2
+<code>list_agents</code></td>
+</tr>
+<tr>
+<td>Read if flagged</td>
+<td>MCP tools whose <code>tool_info.supports_parallel_tool_calls</code>
+is set or that carry a <code>read_only_hint</code> annotation</td>
+</tr>
+<tr>
+<td>Write (alone)</td>
+<td><code>apply_patch</code>, <code>update_plan</code>,
+<code>request_user_input</code>, <code>spawn_agent</code>, all others
+with the default</td>
+</tr>
+</tbody>
+</table>
+<p>Why this split? The code states a reason only for MCP: a comment says
+correctly implemented servers “should tolerate parallel calls to tools
+that advertise themselves as read-only.” For the rest, the split follows
+what each tool changes; this is inferred, not stated. Two patches racing
+on one file would corrupt the turn diff, and <code>update_plan</code>
+replaces shared state. The trade-off is that one slow exclusive call
+blocks every other call behind it.</p>
+<p>Two more rules sit around the lock. A call that arrives after the
+work budget is exhausted returns <code>ToolAbort::BeforeDispatch</code>
+without waiting. When the turn is cancelled, the task is aborted and the
+output reports an abort, unless the handler
+<code>finishes_on_cancellation</code>, as client-side dynamic tools
+do.</p>
+<h2 id="lifecycle-events">Lifecycle events</h2>
+<p>Clients learn about tool progress through events.
+<code>ToolEmitter</code> in <code>core/src/tools/events.rs</code> emits
+a <code>TurnItem::CommandExecution</code> item when a command starts and
+completes it with status, exit code, and output when it ends; a watcher
+streams <code>ExecCommandOutputDelta</code> events between. Patches get
+patch events and a <code>TurnDiff</code> event. The app server maps
+these to item notifications (Chapter 21). Separately,
+<code>notify_tool_start</code> and <code>notify_tool_finish</code> in
+<code>core/src/tools/lifecycle.rs</code> inform extensions registered as
+tool lifecycle contributors (Chapter 19).</p>
+<h2 id="tracing-one-exec_command-call">Tracing one
+<code>exec_command</code> call</h2>
+<p>Take the call from <a href="ch03-one-turn.html">Chapter 3</a>, made
+by a Direct-mode model such as <code>gpt-5.5</code>. The model’s stream
+finishes this item:</p>
+<div class="sourceCode" id="cb6"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;function_call&quot;</span><span class="fu">,</span> <span class="dt">&quot;name&quot;</span><span class="fu">:</span> <span class="st">&quot;exec_command&quot;</span><span class="fu">,</span> <span class="dt">&quot;call_id&quot;</span><span class="fu">:</span> <span class="st">&quot;call_1&quot;</span><span class="fu">,</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a> <span class="dt">&quot;arguments&quot;</span><span class="fu">:</span> <span class="st">&quot;{</span><span class="ch">\&quot;</span><span class="st">cmd</span><span class="ch">\&quot;</span><span class="st">:</span><span class="ch">\&quot;</span><span class="st">cargo test -p parser</span><span class="ch">\&quot;</span><span class="st">,</span><span class="ch">\&quot;</span><span class="st">yield_time_ms</span><span class="ch">\&quot;</span><span class="st">:10000}&quot;</span><span class="fu">}</span></span></code></pre></div>
+<ol type="1">
+<li><code>handle_output_item_done</code> calls
+<code>build_tool_call</code>, which returns a <code>ToolCall</code>
+named <code>functions.exec_command</code> with a <code>Function</code>
+payload. The call item enters history.</li>
+<li><code>ToolCallRuntime::handle_tool_call</code> spawns a task.
+<code>exec_command</code> supports parallel calls, so the task takes the
+read guard.</li>
+<li><code>dispatch_any_with_state</code> finds
+<code>ExecCommandHandler</code>, checks the payload kind, and resolves
+the target environment.</li>
+<li><code>PreToolUse</code> hooks run. They see the tool as
+<code>Bash</code>, the name <code>HookToolName::bash</code> returns,
+with input <code>{"command": ...}</code>.</li>
+<li><code>ExecCommandHandler::handle_call</code> parses the arguments,
+builds the shell argument vector, and checks whether the command is an
+<code>apply_patch</code> invocation (Chapter 11).</li>
+<li>The handler allocates a process ID and calls
+<code>UnifiedExecProcessManager::exec_command</code>, which runs the
+orchestrator, spawns the process, and collects output until the yield
+time passes or the process exits (Chapter 10).</li>
+<li>The handler returns an <code>ExecCommandToolOutput</code>.
+<code>PostToolUse</code> hooks run on it.</li>
+<li><code>to_response_item</code> renders a header and the output and
+wraps them through <code>function_tool_response</code>.</li>
+</ol>
+<p>The result is a <code>function_call_output</code> item. On the wire
+its <code>output</code> is a plain string, because
+<code>FunctionCallOutputPayload</code> serializes a text body as a
+string:</p>
+<div class="sourceCode" id="cb7"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;function_call_output&quot;</span><span class="fu">,</span> <span class="dt">&quot;call_id&quot;</span><span class="fu">:</span> <span class="st">&quot;call_1&quot;</span><span class="fu">,</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a> <span class="dt">&quot;output&quot;</span><span class="fu">:</span> <span class="st">&quot;Chunk ID: 3fa2c1</span><span class="ch">\n</span><span class="st">Wall time: 4.1027 seconds</span><span class="ch">\n</span><span class="st">Process exited with code 101</span><span class="ch">\n</span><span class="st">Original token count: 812</span><span class="ch">\n</span><span class="st">Output:</span><span class="ch">\n</span><span class="st">...&quot;</span><span class="fu">}</span></span></code></pre></div>
+<p>The header format comes from
+<code>ExecCommandToolOutput::response_header</code>; the values here are
+illustrative. <a href="ch10-running-commands.html">Chapter 10</a>
+explains each line.</p>
+<p>A code-mode model makes the same call differently. It emits a
+<code>custom_tool_call</code> to <code>exec</code> whose input is
+JavaScript, such as
+<code>const r = await tools.exec_command({cmd: "cargo test -p parser"}); text(r.output);</code>.
+The nested call enters at step 2 with source
+<code>ToolCallSource::CodeMode</code> and runs steps 2 to 7 unchanged.
+Its result returns to the script as JSON from
+<code>code_mode_result</code>, and the model reads only what the script
+emits, in a <code>custom_tool_call_output</code> (Chapter 12).</p>
+<h2 id="the-handler-catalog">The handler catalog</h2>
+<p>The table lists every handler in
+<code>core/src/tools/handlers/</code>, one line each. The directory
+holds 35 implementations of
+<code>ToolExecutor&lt;ToolInvocation&gt;</code> (counted for this book);
+the multi-agent handlers are grouped by version. Code mode’s
+<code>exec</code> and <code>wait</code> handlers live in
+<code>core/src/tools/code_mode/</code> instead.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Handler</th>
+<th>Tool name</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ExecCommandHandler</code></td>
+<td><code>exec_command</code></td>
+<td>Starts a shell command (Chapter 10)</td>
+</tr>
+<tr>
+<td><code>WriteStdinHandler</code></td>
+<td><code>write_stdin</code></td>
+<td>Writes to or polls a running command</td>
+</tr>
+<tr>
+<td><code>ApplyPatchHandler</code></td>
+<td><code>apply_patch</code></td>
+<td>Verifies, approves, and applies a patch</td>
+</tr>
+<tr>
+<td><code>PlanHandler</code></td>
+<td><code>update_plan</code></td>
+<td>Emits the model’s checklist as <code>PlanUpdate</code></td>
+</tr>
+<tr>
+<td><code>ViewImageHandler</code></td>
+<td><code>view_image</code></td>
+<td>Loads a local image into the conversation</td>
+</tr>
+<tr>
+<td><code>RequestUserInputHandler</code></td>
+<td><code>request_user_input</code></td>
+<td>Asks the user multiple-choice questions</td>
+</tr>
+<tr>
+<td><code>RequestUserInputAsyncHandler</code></td>
+<td><code>request_user_input_async</code></td>
+<td>Asks without blocking the turn</td>
+</tr>
+<tr>
+<td><code>SendMessageToUserAsyncHandler</code></td>
+<td><code>send_message_to_user_async</code></td>
+<td>Messages the user mid-turn</td>
+</tr>
+<tr>
+<td><code>RequestPermissionsHandler</code></td>
+<td><code>request_permissions</code></td>
+<td>Asks for extra file or network access</td>
+</tr>
+<tr>
+<td><code>ListMcpResourcesHandler</code></td>
+<td><code>list_mcp_resources</code></td>
+<td>Lists MCP resources</td>
+</tr>
+<tr>
+<td><code>ListMcpResourceTemplatesHandler</code></td>
+<td><code>list_mcp_resource_templates</code></td>
+<td>Lists MCP resource templates</td>
+</tr>
+<tr>
+<td><code>ReadMcpResourceHandler</code></td>
+<td><code>read_mcp_resource</code></td>
+<td>Reads one MCP resource</td>
+</tr>
+<tr>
+<td><code>McpHandler</code></td>
+<td>one per MCP tool</td>
+<td>Calls a tool on an MCP server</td>
+</tr>
+<tr>
+<td><code>DynamicToolHandler</code></td>
+<td>client-defined</td>
+<td>Forwards a call to the client and waits</td>
+</tr>
+<tr>
+<td><code>ExtensionToolAdapter</code></td>
+<td>extension-defined</td>
+<td>Wraps an extension’s <code>ToolExecutor</code></td>
+</tr>
+<tr>
+<td><code>ToolSearchHandler</code></td>
+<td><code>tool_search</code></td>
+<td>Searches deferred tools with BM25 ranking</td>
+</tr>
+<tr>
+<td><code>CurrentTimeHandler</code></td>
+<td><code>clock.curr_time</code></td>
+<td>Returns the current UTC time</td>
+</tr>
+<tr>
+<td><code>SleepHandler</code></td>
+<td><code>clock.sleep</code></td>
+<td>Waits, ending early on new input</td>
+</tr>
+<tr>
+<td><code>GetContextRemainingHandler</code></td>
+<td><code>get_context_remaining</code></td>
+<td>Reports tokens left in the window</td>
+</tr>
+<tr>
+<td><code>NewContextWindowHandler</code></td>
+<td><code>new_context</code></td>
+<td>Starts a new context window</td>
+</tr>
+<tr>
+<td><code>WaitForEnvironmentHandler</code></td>
+<td><code>wait_for_environment</code></td>
+<td>Waits for a deferred environment</td>
+</tr>
+<tr>
+<td><code>ListAvailablePluginsToInstallHandler</code></td>
+<td><code>list_available_plugins_to_install</code></td>
+<td>Lists installable plugins</td>
+</tr>
+<tr>
+<td><code>RequestPluginInstallHandler</code></td>
+<td><code>request_plugin_install</code></td>
+<td>Asks the user to install a plugin</td>
+</tr>
+<tr>
+<td><code>TestSyncHandler</code></td>
+<td><code>test_sync_tool</code></td>
+<td>Synchronizes tests; test only</td>
+</tr>
+<tr>
+<td><code>multi_agents</code> handlers (V1)</td>
+<td><code>spawn_agent</code>, <code>send_input</code>,
+<code>wait_agent</code>, <code>resume_agent</code>,
+<code>close_agent</code></td>
+<td>Control sub-agents (Chapter 20)</td>
+</tr>
+<tr>
+<td><code>multi_agents_v2</code> handlers</td>
+<td><code>spawn_agent</code>, <code>send_message</code>,
+<code>followup_task</code>, <code>wait_agent</code>,
+<code>list_agents</code>, <code>interrupt_agent</code>,
+<code>stop_agent</code></td>
+<td>Control sub-agents, newer runtime</td>
+</tr>
+</tbody>
+</table>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong> Bundled
+catalog: 13 of 14 models use <code>code_mode_only</code> and Responses
+Lite, overriding the <code>code_mode</code> flags.
+<code>shell_tool</code>, <code>unified_exec</code>, and
+<code>view_image</code>: STABLE, on by default. <code>code_mode</code>,
+<code>standalone_web_search</code>,
+<code>request_permissions_tool</code>, <code>token_budget</code>,
+<code>current_time_reminder</code>, and <code>deferred_executor</code>:
+UNDER DEVELOPMENT, off by default. Per-step tool plan, read/write
+admission lock, and hook dispatch: IMPLEMENTED. The legacy
+<code>shell</code> function tool and the Responses
+<code>local_shell</code> tool: removed; <code>ConfigShellToolType</code>
+keeps <code>default</code>, <code>local</code>, and
+<code>shell_command</code> only as aliases for <code>UnifiedExec</code>.
+Read in code, not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Model gets <code>unsupported call: shell</code></td>
+<td>Replayed history or an old prompt calls a removed tool</td>
+<td><code>unsupported_tool_call_message</code> in
+<code>registry.rs</code></td>
+</tr>
+<tr>
+<td>No shell or patch tools at all</td>
+<td><code>require_managed_sandbox</code> set without a managed
+profile</td>
+<td><code>add_core_tool_sources</code> in <code>spec_plan.rs</code></td>
+</tr>
+<tr>
+<td>Turn fails with a tool collision error</td>
+<td>Two tools share a name and <code>error_on_tool_collisions</code> is
+on</td>
+<td><code>tool_registry.error_on_tool_collisions</code></td>
+</tr>
+<tr>
+<td>An MCP tool is missing from the prompt</td>
+<td>It was deferred behind <code>tool_search</code></td>
+<td><code>apply_mcp_tool_exposure_policy</code></td>
+</tr>
+<tr>
+<td>No web search in requests</td>
+<td>Responses Lite, provider lacks it, or mode
+<code>disabled</code></td>
+<td><code>hosted_model_tool_specs</code></td>
+</tr>
+<tr>
+<td>Calls run one at a time</td>
+<td>One call holds the write guard, such as
+<code>apply_patch</code></td>
+<td><code>supports_parallel_tool_calls</code> of each handler</td>
+</tr>
+<tr>
+<td>Turn ends with a fatal tool error</td>
+<td>Payload kind did not match the registered tool</td>
+<td><code>matches_kind</code> in <code>CoreToolRuntime</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where it lives</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Per-step tool plan</td>
+<td><code>codex:codex-rs/core/src/tools/spec_plan.rs</code></td>
+<td><code>build_tool_router</code></td>
+</tr>
+<tr>
+<td>Shell tool conditions</td>
+<td><code>codex:codex-rs/core/src/tools/spec_plan.rs</code></td>
+<td><code>add_shell_tools</code></td>
+</tr>
+<tr>
+<td>Wire spec enum</td>
+<td><code>codex:codex-rs/tools/src/tool_spec.rs</code></td>
+<td><code>ToolSpec</code></td>
+</tr>
+<tr>
+<td>Shared tool contract and exposure</td>
+<td><code>codex:codex-rs/tools/src/tool_executor.rs</code></td>
+<td><code>ToolExposure</code></td>
+</tr>
+<tr>
+<td>Model item to tool call</td>
+<td><code>codex:codex-rs/core/src/tools/router.rs</code></td>
+<td><code>build_tool_call</code></td>
+</tr>
+<tr>
+<td>Core contract and dispatch</td>
+<td><code>codex:codex-rs/core/src/tools/registry.rs</code></td>
+<td><code>dispatch_any_with_state</code></td>
+</tr>
+<tr>
+<td>Parallel admission lock</td>
+<td><code>codex:codex-rs/core/src/tools/parallel.rs</code></td>
+<td><code>parallel_execution</code></td>
+</tr>
+<tr>
+<td>Approval, sandbox, retry</td>
+<td><code>codex:codex-rs/core/src/tools/orchestrator.rs</code></td>
+<td><code>ToolOrchestrator</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>When does Codex decide which tools the model
+sees?</strong><br />
+Before every sampling request, when <code>build_tool_router</code>
+builds a fresh registry from features, model fields, policy, MCP,
+extensions, and client tools.</p>
+<p><strong>What are the three kinds of tool spec the Responses API
+receives?</strong><br />
+Function tools with a JSON schema, custom tools with a Lark grammar such
+as <code>apply_patch</code>, and hosted tools such as
+<code>web_search</code>.</p>
+<p><strong>Which trait does a core tool handler
+implement?</strong><br />
+<code>ToolExecutor&lt;ToolInvocation&gt;</code> plus
+<code>CoreToolRuntime</code>; no <code>ToolHandler</code> trait exists
+at this commit.</p>
+<p><strong>Why can <code>exec_command</code> calls overlap while
+<code>apply_patch</code> calls cannot?</strong><br />
+<code>exec_command</code> takes the read side of the admission lock;
+<code>apply_patch</code> keeps the default and takes the write side, so
+it runs alone.</p>
+<p><strong>What does the model see when a hook blocks a
+call?</strong><br />
+An ordinary output item carrying the block message; only a
+<code>Fatal</code> error ends the turn instead.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch08-compaction.html">&larr; 8. Compaction and the Token Budget</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch10-running-commands.html">10. Running Commands &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

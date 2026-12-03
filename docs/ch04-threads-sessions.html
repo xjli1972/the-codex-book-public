@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4. Threads, Sessions, and the Protocol | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch03-one-turn.html">&larr; 3. One Turn, End to End</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch05-turn-loop.html">5. The Turn Loop &rarr;</a></nav>
+<main>
+<div class="partbanner"><p class="partname">Part II. The Engine</p><p>The Rust core that owns a conversation: threads, sessions, the turn loop, the model client, the context window, and compaction.</p></div>
+<h1 id="threads-sessions-and-the-protocol">4. Threads, Sessions, and the
+Protocol</h1>
+<div class="bigidea">
+<p>Each thread is a small actor. A <code>ThreadManager</code> builds it,
+a <code>CodexThread</code> handle fronts it, and one
+<code>submission_loop</code> task inside its <code>Session</code> takes
+commands from a bounded queue in order and answers through an unbounded
+stream of typed events. User input travels beside the protocol, not
+inside it, so that the caller learns at once whether its message started
+a turn or steered one.</p>
+</div>
+<p><a href="ch03-one-turn.html">Chapter 3</a> followed one message
+through every layer. This chapter looks at the first layer below the
+surfaces: how a thread comes to exist, what the <code>CodexThread</code>
+handle and the <code>Session</code> each own, and how commands and
+events cross between them.</p>
+<p>Clients send <code>Op</code> values wrapped in a
+<code>Submission</code>, and Codex answers with <code>Event</code>
+values. A typed item model, <code>TurnItem</code>, rides on top of the
+events, beside the older per-tool events. The chapter ends with the one
+input that is deliberately not an <code>Op</code>: the user’s
+message.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch04-thread-runtime.png"
+alt="ThreadManager registers each CodexThread in its registry; the CodexThread holds the Session and the SessionIo endpoints; submissions flow through a bounded channel into one submission_loop task, which drives the Session and its active turn, and events flow back through an unbounded channel to the client and into the rollout." />
+<figcaption aria-hidden="true">ThreadManager registers each CodexThread
+in its registry; the CodexThread holds the Session and the SessionIo
+endpoints; submissions flow through a bounded channel into one
+submission_loop task, which drives the Session and its active turn, and
+events flow back through an unbounded channel to the client and into the
+rollout.</figcaption>
+</figure>
+<p>Start with the client on the left. It asks <code>ThreadManager</code>
+for a thread and gets back a <code>CodexThread</code>, which the manager
+also keeps in its <code>ThreadRegistry</code>. Every command goes
+through the <code>CodexThread</code> onto a bounded submission channel
+of 512 slots. One tokio task, <code>submission_loop</code>, drains that
+channel and calls into the <code>Session</code>, which owns the history
+and at most one <code>ActiveTurn</code>. Events go out on an unbounded
+channel to whoever reads <code>next_event</code>; each is first written
+to the rollout (Chapter 24).</p>
+<h2 id="threadmanager-the-registry-of-live-threads">ThreadManager: the
+registry of live threads</h2>
+<p><code>ThreadManager</code> is, in its own doc comment, “responsible
+for creating threads and maintaining them in memory.” It wraps an
+<code>Arc&lt;ThreadManagerState&gt;</code> so that the multi-agent
+controller, <code>LocalAgentControl</code>, can hold a weak reference to
+the state without keeping it alive (see <a
+href="ch20-multi-agent.html">Chapter 20</a>).</p>
+<p><code>ThreadManagerState</code> holds the services every thread
+shares, and two fields that matter here. <code>threads</code> is a
+<code>ThreadRegistry</code>, an <code>RwLock</code> around a
+<code>HashMap&lt;ThreadId, Arc&lt;CodexThread&gt;&gt;</code>.
+<code>thread_created_tx</code> is a <code>broadcast</code> channel with
+<code>THREAD_CREATED_CHANNEL_CAPACITY</code> of 1024 slots, which
+callers read through <code>subscribe_thread_created</code>. Only the
+agent spawn paths call <code>notify_thread_created</code>; a plain
+<code>start_thread</code> does not announce itself there.</p>
+<h3 id="starting-a-thread">Starting a thread</h3>
+<p><code>ThreadManager::start_thread(StartThreadOptions)</code> calls
+<code>start_thread_inner</code>, which builds a
+<code>ThreadSpawnRequest</code> and hands it to
+<code>ThreadManagerState::spawn_thread</code>. That function boxes the
+startup future, and its comment gives a compile-time reason: “Erase the
+startup future here so each caller doesn’t compile its own copy.”
+Resume, fork, and internal sessions reach the same function, so the
+startup path exists once. Its inner half prepares configuration, models,
+MCP servers, and plugins, then calls
+<code>Session::spawn(SessionSpawnArgs { .. })</code>. That returns an
+<code>Arc&lt;Session&gt;</code>, the engine state, and a
+<code>SessionIo</code>, the queue endpoints.</p>
+<h3 id="registration-and-newthread">Registration and
+<code>NewThread</code></h3>
+<p><code>finalize_thread_spawn</code> turns a spawned session into a
+registered thread. It starts with a check on the first event, in
+<code>codex-rs/core/src/thread_manager.rs</code>:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> event <span class="op">=</span> io<span class="op">.</span>next_event()<span class="op">.</span><span class="kw">await</span><span class="op">?;</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> <span class="kw">mut</span> session_configured <span class="op">=</span> <span class="cf">match</span> event <span class="op">{</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>    Event <span class="op">{</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>        id<span class="op">,</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>        msg<span class="op">:</span> <span class="pp">EventMsg::</span>SessionConfigured(session_configured)<span class="op">,</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span> <span class="cf">if</span> id <span class="op">==</span> INITIAL_SUBMIT_ID <span class="op">=&gt;</span> session_configured<span class="op">,</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    _ <span class="op">=&gt;</span> <span class="op">{</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="cn">Err</span>(<span class="pp">CodexErr::</span>SessionConfiguredNotFirstEvent)<span class="op">;</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a><span class="op">};</span></span></code></pre></div>
+<p><code>INITIAL_SUBMIT_ID</code> is the empty string. The session sends
+<code>SessionConfigured</code> with that ID before any other event, and
+the manager treats anything else as a broken startup. The event carries
+the model, the working directory, the rollout path, and the approvals
+reviewer, so the client learns the thread’s real configuration before it
+sends a command.</p>
+<p>Next, under the registry’s write lock, the function checks that the
+managed Guardian policy did not change during startup (see <a
+href="ch16-network-guardian.html">Chapter 16</a>). It then looks for a
+vacant entry for the thread ID. If the entry is vacant, it builds
+<code>CodexThread::new(session, io, ..)</code>, flips a
+<code>ThreadRegistrationReceipt</code> with
+<code>registered.store(true, Ordering::Release)</code>, and inserts the
+thread. If the ID is already present, startup fails with “thread
+{thread_id} is already running”, and the function calls
+<code>io.shutdown_and_wait()</code> so the orphaned session does not
+leak.</p>
+<p>A successful start returns <code>NewThread</code> with three fields:
+<code>thread_id</code>, <code>thread: Arc&lt;CodexThread&gt;</code>, and
+the <code>session_configured</code> event, so no caller has to read it
+again.</p>
+<h3 id="resume-fork-and-shutdown">Resume, fork, and shutdown</h3>
+<p>Resume and fork differ from a new start mainly in the
+<code>InitialHistory</code> they pass.
+<code>resume_thread_with_history</code> takes history the caller already
+loaded. <code>resume_legacy_thread_from_rollout</code> reads a whole
+rollout file first and then calls the same function.</p>
+<p><code>fork_thread_from_history</code> copies history into a new
+thread with <code>ForkPersistence::Copied</code>. A
+<code>ForkSnapshot</code> chooses where to cut.
+<code>TruncateBeforeNthUserMessage(usize)</code> cuts before the nth
+user message. <code>Interrupted</code> takes the persisted history as if
+the source thread had been interrupted now; if that history ends
+mid-turn, the doc comment says the fork gets “the same
+<code>&lt;turn_aborted&gt;</code> marker produced by a real interrupt.”
+A second entry point, <code>fork_prepared_thread</code>, references the
+parent’s history instead of copying it (Chapter 24).</p>
+<p>Removal and shutdown are separate. <code>remove_thread</code> drops
+the registry entry, though other <code>Arc</code> holders may keep the
+thread alive. <code>remove_thread_for_client</code> refuses an internal
+worker with “live internal threads can only be removed by their owner”.
+<code>shutdown_all_threads_bounded(timeout)</code> sends a shutdown to
+every thread at once, waits under <code>tokio::time::timeout</code>, and
+sorts each thread into <code>completed</code>,
+<code>submit_failed</code>, or <code>timed_out</code>. It removes only
+the threads that completed, so a caller can retry the rest.</p>
+<h2 id="codexthread-and-session">CodexThread and Session</h2>
+<h3 id="two-halves-of-one-thread">Two halves of one thread</h3>
+<p>This book uses “thread” for one conversation and “session” for the
+in-memory engine state that serves it, and the code draws the same line.
+<code>CodexThread</code> is the public handle; its doc comment calls it
+the “Conduit for the bidirectional stream of messages that compose a
+thread”. It holds the <code>session: Arc&lt;Session&gt;</code>, the
+<code>io: SessionIo</code>, a <code>residency_gate</code> used by
+multi-agent mail, the <code>session_source</code>, startup metadata, and
+the <code>rollout_path</code>.</p>
+<p>Most <code>CodexThread</code> methods do one of two things. Commands
+such as <code>submit</code>, <code>start_or_steer_turn</code>, and
+<code>shutdown_and_wait</code> go through <code>io</code> onto the
+submission channel. Queries such as <code>has_active_turn</code> and
+<code>token_usage_info</code> read <code>session</code> directly. Reads
+stay cheap, and every mutation stays in queue order.</p>
+<h3 id="what-a-session-holds">What a Session holds</h3>
+<p><code>Session</code> is defined in
+<code>codex-rs/core/src/session/session.rs</code>. Its doc comment
+states the central invariant: “A session has at most 1 running task at a
+time, and can be interrupted by user input.” The fields that carry that
+invariant are these:</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>state</code></td>
+<td><code>Mutex&lt;SessionState&gt;</code></td>
+<td>History, rate limits, token usage, settings</td>
+</tr>
+<tr>
+<td><code>active_turn</code></td>
+<td><code>Mutex&lt;Option&lt;ActiveTurn&gt;&gt;</code></td>
+<td>The one turn slot (Chapter 5)</td>
+</tr>
+<tr>
+<td><code>input_queue</code></td>
+<td><code>InputQueue</code></td>
+<td>Steered input and agent mail</td>
+</tr>
+<tr>
+<td><code>tx_event</code></td>
+<td><code>Sender&lt;Event&gt;</code></td>
+<td>The sending end of the event channel</td>
+</tr>
+<tr>
+<td><code>agent_status</code></td>
+<td><code>watch::Sender&lt;AgentStatus&gt;</code></td>
+<td>Last known status</td>
+</tr>
+</tbody>
+</table>
+<p><code>SessionState</code> holds the conversation <code>history</code>
+as a <code>ContextManager</code> (Chapter 7), the latest rate limits and
+token usage, and the previous turn’s settings. <code>ActiveTurn</code>
+holds the running task and the turn’s pending approvals and input; <a
+href="ch05-turn-loop.html">Chapter 5</a> takes it apart with
+<code>TurnContext</code>.</p>
+<h2 id="the-submission-queue">The submission queue</h2>
+<h3 id="submission-and-submissionop"><code>Submission</code> and
+<code>SubmissionOp</code></h3>
+<p><code>Session::spawn</code> creates the channels in two lines of
+<code>codex-rs/core/src/session/mod.rs</code>:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> (tx_sub<span class="op">,</span> rx_sub) <span class="op">=</span> <span class="pp">async_channel::</span>bounded(SUBMISSION_CHANNEL_CAPACITY)<span class="op">;</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> (tx_event<span class="op">,</span> rx_event) <span class="op">=</span> <span class="pp">async_channel::</span>unbounded()<span class="op">;</span></span></code></pre></div>
+<p><code>SUBMISSION_CHANNEL_CAPACITY</code> is 512. The submission
+channel carries <code>Box&lt;Submission&gt;</code>, and a comment on
+<code>SessionIo</code> explains the box: the bounded channel reserves
+all its slots at startup, so boxing reserves only a pointer per slot. A
+<code>Submission</code> has eight fields: the <code>id</code>, the
+<code>op</code>, <code>turn_extension_init</code>, a W3C
+<code>trace</code> carrier, <code>parent_turn_id</code>,
+<code>root_turn_id</code>, a <code>residency_guard</code>, and a
+<code>message_delivery</code> handle.</p>
+<p>The <code>op</code> field is not a protocol <code>Op</code> but a
+core-only <code>SubmissionOp</code>, defined in
+<code>codex-rs/core/src/session/submission.rs</code>:</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="co">/// Turn input crosses this queue only after the submitting host has resolved its attachments.</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">enum</span> SubmissionOp <span class="op">{</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    Protocol(<span class="dt">Box</span><span class="op">&lt;</span>Op<span class="op">&gt;</span>)<span class="op">,</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    StopWorker(<span class="pp">oneshot::</span>Sender<span class="op">&lt;</span><span class="pp">std::sync::</span>Arc<span class="op">&lt;</span><span class="kw">super</span><span class="pp">::worker_stop::</span>WorkerSlots<span class="op">&gt;&gt;</span>)<span class="op">,</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    TurnInput <span class="op">{</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>        request<span class="op">:</span> <span class="dt">Box</span><span class="op">&lt;</span>TurnInputRequest<span class="op">&lt;</span>ResolvedUserInput<span class="op">&gt;&gt;,</span></span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>        mode<span class="op">:</span> TurnInputMode<span class="op">,</span></span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>        reply<span class="op">:</span> <span class="pp">oneshot::</span>Sender<span class="op">&lt;</span>CodexResult<span class="op">&lt;</span>TurnInputSubmission<span class="op">&gt;&gt;,</span></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p><code>Protocol</code> wraps any public <code>Op</code>.
+<code>StopWorker</code> stops a multi-agent worker and returns its
+execution slots. <code>TurnInput</code> is the user’s message, discussed
+at the end of the chapter. Submission IDs come from
+<code>new_submission_id</code>, a UUIDv7; the doc comment notes that the
+app server exposes turn-creating submission IDs as public turn IDs
+(Chapter 21) and that some callers rely on the embedded timestamp.</p>
+<h3 id="one-loop-one-order">One loop, one order</h3>
+<p><code>Session::spawn</code> starts the consumer with
+<code>tokio::spawn</code>. The comment above it reads “This task will
+run until Op::Shutdown is received.” The task is
+<code>submission_loop</code> in
+<code>codex-rs/core/src/session/handlers.rs</code>. Each pass runs a
+<code>tokio::select!</code> marked <code>biased</code>, so the branches
+are polled in written order:</p>
+<ol type="1">
+<li>Tree shutdown: the agent tree’s shutdown token fired.</li>
+<li>Model catalog updates: apply new model settings and loop.</li>
+<li>The next submission from the channel.</li>
+<li><code>pending_work_wake</code>: start a turn for queued work if the
+session is idle.</li>
+<li>Turn-start admission updates from extensions.</li>
+<li>Mailbox updates from other agents.</li>
+</ol>
+<p>For a submission, the loop dispatches on <code>SubmissionOp</code>,
+then on <code>Op</code> with one <code>match</code> arm per variant, and
+awaits the handler before it takes the next submission. That rule gives
+Codex its ordering guarantee: an <code>Op::ThreadSettings</code> sent
+before a message applies before that message. The
+<code>ThreadSettings</code> doc comment names this as the reason it
+shares the queue: “so app-server can preserve caller order between both
+kinds of mutation.”</p>
+<p>Awaiting each handler has a cost: a slow handler would delay every
+later command, including <code>Op::Interrupt</code>. So handlers that
+start long work spawn it; a turn runs on its own tokio task (Chapter
+5).</p>
+<p>Three exits end the loop. <code>Op::Shutdown</code> calls
+<code>shutdown</code>, which returns <code>true</code>. A closed channel
+returns <code>None</code>, and the loop still tears down the runtime and
+closes persistence, without a <code>ShutdownComplete</code> event. A
+tree shutdown stops the member and breaks. Any <code>Op</code> the loop
+does not know falls through <code>_ =&gt; false</code>, with the comment
+“Ignore unknown ops; enum is non_exhaustive to allow extensions.”</p>
+<p><code>shutdown</code> tears down the session runtime, records a
+turn-count metric, and closes thread persistence with
+<code>live_thread.shutdown()</code>. Only then does it deliver
+<code>EventMsg::ShutdownComplete</code>, directly to the event channel.
+<code>SessionIo::shutdown_and_wait</code> submits
+<code>Op::Shutdown</code>, tolerates an <code>InternalAgentDied</code>
+error from a loop that already stopped, and awaits
+<code>session_loop_termination</code>, a shared future that resolves
+when the loop task ends.</p>
+<h3 id="the-event-stream">The event stream</h3>
+<p>An <code>Event</code> is a two-field envelope:</p>
+<div class="sourceCode" id="cb4"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">struct</span> Event <span class="op">{</span></span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Submission `id` that this event is correlated with.</span></span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span> id<span class="op">:</span> <span class="dt">String</span><span class="op">,</span></span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Payload</span></span>
+<span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span> msg<span class="op">:</span> EventMsg<span class="op">,</span></span>
+<span id="cb4-6"><a href="#cb4-6" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>The <code>id</code> ties each event to the submission that caused it.
+For events inside a turn it is the turn’s ID, the <code>sub_id</code> of
+its <code>TurnContext</code>. <code>EventMsg</code> serializes with
+<code>#[serde(tag = "type", rename_all = "snake_case")]</code>, but a
+per-variant rename keeps the v1 name for a turn start: it appears on the
+wire as <code>{"type":"task_started", ...}</code>, and
+<code>turn_started</code> is accepted only as an alias.</p>
+<p><code>Session::send_event</code> is the normal producer. It writes
+the event to the rollout as <code>RolloutItem::EventMsg</code> and then
+delivers it. Delivery, in <code>deliver_event_raw</code>, updates the
+<code>agent_status</code> watch from the event and sends it on
+<code>tx_event</code>. If the receiver is gone, the send failure is
+logged at debug level and dropped; the engine does not stop because
+nobody is listening. On the other side,
+<code>CodexThread::next_event</code> maps a closed channel to
+<code>CodexErr::InternalAgentDied</code>.</p>
+<p>The event channel is unbounded, so a slow client cannot block the
+session in the middle of a model stream or a tool. The price is memory:
+a client that stops reading lets events pile up, and
+<code>queued_event_count</code> exposes the backlog.</p>
+<h2 id="the-protocol-vocabulary">The protocol vocabulary</h2>
+<h3 id="op-36-commands"><code>Op</code>: 36 commands</h3>
+<p><code>Op</code> lives in
+<code>codex-rs/protocol/src/protocol.rs</code> and is
+<code>#[non_exhaustive]</code>. Its 36 variants fall into six families;
+the family names are this book’s labels, not the code’s.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Family</th>
+<th>Count</th>
+<th>Variants</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Interrupt and stop</td>
+<td>5</td>
+<td><code>Interrupt</code>, <code>InterruptAgent</code>,
+<code>InterruptIfNoPendingInput</code>,
+<code>SuspendTurnAndShutdown</code>, <code>Shutdown</code></td>
+</tr>
+<tr>
+<td>Realtime voice</td>
+<td>10</td>
+<td><code>RealtimeConversationStart</code>, <code>...Attach</code>,
+<code>...Audio</code>, <code>...Close</code>, and six more</td>
+</tr>
+<tr>
+<td>Turn and thread settings</td>
+<td>5</td>
+<td><code>RecoverTurn</code>, <code>ThreadSettings</code>,
+<code>TurnSettings</code>, <code>ReplaceDynamicTools</code>,
+<code>SetThreadMemoryMode</code></td>
+</tr>
+<tr>
+<td>Replies to requests</td>
+<td>9</td>
+<td><code>ExecApproval</code>, <code>PatchApproval</code>,
+<code>CancelPatchApproval</code>, <code>ResolveElicitation</code>,
+<code>UserInputAnswer</code>, and four more</td>
+</tr>
+<tr>
+<td>Task starters</td>
+<td>4</td>
+<td><code>Compact</code>, <code>Review</code>,
+<code>RunUserShellCommand</code>,
+<code>InterAgentCommunication</code></td>
+</tr>
+<tr>
+<td>Runtime maintenance</td>
+<td>3</td>
+<td><code>CleanBackgroundTerminals</code>,
+<code>RefreshMcpServers</code>, <code>ReloadUserConfig</code></td>
+</tr>
+</tbody>
+</table>
+<p>Several variants carry a <code>oneshot::Sender</code> in their
+payload: <code>InterruptIfNoPendingInput</code>,
+<code>RecoverTurn</code>, <code>TurnSettings</code>, and
+<code>ReplaceDynamicTools</code>, among others. Those are request and
+reply calls threaded through the queue. A sender cannot be serialized,
+and <code>Op</code> derives only <code>Debug</code>, so it is an
+in-process type. The app server translates its JSON-RPC methods into
+<code>Op</code> values and turn-input calls (Chapter 21);
+<code>Op</code> itself never crosses a socket.</p>
+<p>The replies family closes loops that events open:
+<code>ExecApprovalRequest</code> parks a oneshot sender in the turn’s
+state, and the client’s <code>Op::ExecApproval</code> resolves it
+(Chapter 13).</p>
+<h3 id="eventmsg-86-events"><code>EventMsg</code>: 86 events</h3>
+<p><code>EventMsg</code> has 86 variants. Two of them,
+<code>PrivateSessionEvent</code> and
+<code>NetworkApprovalResolved</code>, are marked
+<code>#[serde(skip)]</code>, so they stay in process and never reach the
+wire. The table groups the rest by family; again the labels are this
+book’s.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Family</th>
+<th>Count</th>
+<th>Examples</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Turn lifecycle</td>
+<td>8</td>
+<td><code>TurnStarted</code>, <code>TurnComplete</code>,
+<code>TurnAborted</code>, <code>TurnDiff</code>,
+<code>TokenCount</code></td>
+</tr>
+<tr>
+<td>Typed items and deltas</td>
+<td>8</td>
+<td><code>ItemStarted</code>, <code>ItemCompleted</code>,
+<code>AgentMessageContentDelta</code>, <code>HookStarted</code></td>
+</tr>
+<tr>
+<td>Older per-tool and message events</td>
+<td>20</td>
+<td><code>AgentMessage</code>, <code>UserMessage</code>,
+<code>ExecCommandBegin</code>, <code>ExecCommandEnd</code>,
+<code>PatchApplyEnd</code></td>
+</tr>
+<tr>
+<td>Requests to the client</td>
+<td>9</td>
+<td><code>ExecApprovalRequest</code>,
+<code>ApplyPatchApprovalRequest</code>, <code>RequestUserInput</code>,
+<code>ElicitationRequest</code></td>
+</tr>
+<tr>
+<td>Session and environment</td>
+<td>9</td>
+<td><code>SessionConfigured</code>, <code>ShutdownComplete</code>,
+<code>McpStartupComplete</code>, <code>ThreadQueueChanged</code></td>
+</tr>
+<tr>
+<td>Errors and notices</td>
+<td>7</td>
+<td><code>Error</code>, <code>Warning</code>, <code>StreamError</code>,
+<code>DeprecationNotice</code></td>
+</tr>
+<tr>
+<td>Model and server metadata</td>
+<td>7</td>
+<td><code>ModelReroute</code>, <code>SafetyBuffering</code>,
+<code>RawResponseItem</code></td>
+</tr>
+<tr>
+<td>Multi-agent</td>
+<td>11</td>
+<td><code>CollabAgentSpawnBegin</code>, <code>CollabWaitingEnd</code>,
+<code>SubAgentActivity</code></td>
+</tr>
+<tr>
+<td>Realtime voice</td>
+<td>5</td>
+<td><code>RealtimeConversationStarted</code>,
+<code>RealtimeConversationClosed</code></td>
+</tr>
+<tr>
+<td>Review mode</td>
+<td>2</td>
+<td><code>EnteredReviewMode</code>, <code>ExitedReviewMode</code></td>
+</tr>
+</tbody>
+</table>
+<p>Every client must handle the lifecycle family: a turn opens with
+<code>TurnStarted</code> and ends with one <code>TurnComplete</code> or
+<code>TurnAborted</code> (Chapter 5).</p>
+<h2 id="typed-items-and-the-older-events">Typed items and the older
+events</h2>
+<p>The protocol grew in two layers. The older layer has one event pair
+per kind of work: <code>ExecCommandBegin</code> and
+<code>ExecCommandEnd</code> for a command, <code>McpToolCallBegin</code>
+and <code>McpToolCallEnd</code> for an MCP call,
+<code>AgentMessage</code> for a finished reply. The newer layer has one
+pair for everything: <code>ItemStarted</code> and
+<code>ItemCompleted</code>, each carrying a <code>TurnItem</code>.</p>
+<p><code>TurnItem</code>, in
+<code>codex-rs/protocol/src/items.rs</code>, is an enum of 19 variants
+tagged by <code>type</code>, from <code>UserMessage</code> and
+<code>AgentMessage</code> through <code>CommandExecution</code> and
+<code>FileChange</code> to <code>ContextCompaction</code>, plus an
+<code>Extension</code> variant whose schema an extension owns.
+<code>ItemStartedEvent</code> carries <code>thread_id</code>,
+<code>turn_id</code>, the <code>item</code>, and
+<code>started_at_ms</code>. <code>ItemCompletedEvent</code> carries the
+same plus <code>completed_at_ms</code>, which defaults through
+<code>default_item_completed_at_ms</code> so that old rollouts without
+the field still load.</p>
+<p>Codex sends both layers. The bridge is the
+<code>HasLegacyEvent</code> trait in
+<code>codex-rs/protocol/src/legacy_events.rs</code>, whose doc comment
+says it “converts canonical item lifecycle events back into the legacy
+raw event stream used by compatibility consumers that have not migrated
+to <code>TurnItem</code>.” <code>Session::send_event</code> calls it
+after it sends each canonical event:</p>
+<div class="sourceCode" id="cb5"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> show_raw_agent_reasoning <span class="op">=</span> <span class="kw">self</span><span class="op">.</span>show_raw_agent_reasoning()<span class="op">;</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> legacy <span class="kw">in</span> legacy_source<span class="op">.</span>as_legacy_events(show_raw_agent_reasoning) <span class="op">{</span></span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>    <span class="co">// ...</span></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>    <span class="kw">let</span> legacy_event <span class="op">=</span> Event <span class="op">{</span></span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>        id<span class="op">:</span> turn_context<span class="op">.</span>sub_id<span class="op">.</span>clone()<span class="op">,</span></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>        msg<span class="op">:</span> legacy<span class="op">,</span></span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>    <span class="op">};</span></span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>    <span class="kw">self</span><span class="op">.</span>send_event_raw(legacy_event)<span class="op">.</span><span class="kw">await</span><span class="op">;</span></span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>Only <code>ItemStarted</code>, <code>ItemCompleted</code>, and the
+three content-delta events have an implementation, and the three delta
+implementations return nothing. So in practice the fan-out happens on
+item start and completion. An <code>ItemStarted</code> with a
+<code>CommandExecution</code> item yields an
+<code>ExecCommandBegin</code>. An <code>ItemCompleted</code> with that
+item yields an <code>ExecCommandEnd</code>, unless the command is still
+<code>InProgress</code>. A completed <code>UserMessage</code> item
+yields the older <code>UserMessage</code> event, with the text inputs
+flattened into one <code>message</code> string.</p>
+<p>The test <code>user_message_item_is_emitted</code> in
+<code>codex-rs/core/tests/suite/items.rs</code> shows the order a client
+sees. It submits a text input and a file image, then asserts three
+events: <code>ItemStarted</code> with a
+<code>TurnItem::UserMessage</code>, then <code>ItemCompleted</code> with
+the same item <code>id</code> and content, then the older
+<code>EventMsg::UserMessage</code> with <code>message</code> equal to
+“please inspect sample.txt” and <code>file_ids</code> equal to
+<code>Some(vec!["file_123"])</code>.</p>
+<h2 id="why-user-input-is-not-an-op">Why user input is not an
+<code>Op</code></h2>
+<p>No <code>Op</code> variant carries a user message. The message goes
+on the same queue as <code>SubmissionOp::TurnInput</code>, and the
+reason is the reply. A client that sends a message while a turn runs
+needs to know whether it started a new turn, joined the running one, or
+bounced. A fire-and-forget <code>Op</code> could answer only through a
+later event that the client would have to correlate.</p>
+<p><code>CodexThread::start_or_steer_turn</code> passes
+<code>TurnInputMode::StartOrSteer</code>. The other modes are
+<code>StartIfIdle</code>,
+<code>ContinueIfIdle { expected_previous_turn_id }</code>, and
+<code>Steer { expected_turn_id }</code>, each with its own entry point.
+Before the request enters the queue, <code>resolve_client_inputs</code>
+reads local images and audio; it moves that work onto
+<code>tokio::task::spawn_blocking</code> only when the input has a
+<code>LocalImage</code> or <code>LocalAudio</code>. Every mode except
+<code>Steer</code> also calls
+<code>ensure_execution_capacity_for_turn_start</code>. Then
+<code>SessionIo::submit_turn_input</code> does the rest:</p>
+<div class="sourceCode" id="cb6"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> id <span class="op">=</span> new_submission_id()<span class="op">;</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> (reply_tx<span class="op">,</span> reply_rx) <span class="op">=</span> <span class="pp">oneshot::</span>channel()<span class="op">;</span></span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="co">// ...</span></span>
+<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a><span class="kw">self</span><span class="op">.</span>submit_with_id(<span class="dt">Box</span><span class="pp">::</span>new(Submission <span class="op">{</span></span>
+<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a>    id<span class="op">,</span></span>
+<span id="cb6-6"><a href="#cb6-6" aria-hidden="true" tabindex="-1"></a>    op<span class="op">:</span> <span class="pp">SubmissionOp::</span>TurnInput <span class="op">{</span></span>
+<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a>        request<span class="op">:</span> <span class="dt">Box</span><span class="pp">::</span>new(request)<span class="op">,</span></span>
+<span id="cb6-8"><a href="#cb6-8" aria-hidden="true" tabindex="-1"></a>        mode<span class="op">,</span></span>
+<span id="cb6-9"><a href="#cb6-9" aria-hidden="true" tabindex="-1"></a>        reply<span class="op">:</span> reply_tx<span class="op">,</span></span>
+<span id="cb6-10"><a href="#cb6-10" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb6-11"><a href="#cb6-11" aria-hidden="true" tabindex="-1"></a>    <span class="co">// ...</span></span>
+<span id="cb6-12"><a href="#cb6-12" aria-hidden="true" tabindex="-1"></a><span class="op">}</span>))</span>
+<span id="cb6-13"><a href="#cb6-13" aria-hidden="true" tabindex="-1"></a><span class="op">.</span><span class="kw">await</span><span class="op">?;</span></span>
+<span id="cb6-14"><a href="#cb6-14" aria-hidden="true" tabindex="-1"></a>reply_rx<span class="op">.</span><span class="kw">await</span><span class="op">.</span>unwrap_or(<span class="cn">Err</span>(<span class="pp">CodexErr::</span>InternalAgentDied))</span></code></pre></div>
+<p>In the loop, the <code>TurnInput</code> arm awaits
+<code>turn_input::admit</code> and sends its result on the oneshot. The
+answer is a <code>TurnInputSubmission</code> with four variants.
+<code>Started { turn_id, root_turn_id }</code> means a new turn exists.
+<code>Steered { turn_id, root_turn_id }</code> means the input joined
+the active turn. <code>Accepted</code> covers agent messages handed to
+native delivery. <code>NotSubmitted { reason }</code> carries one of ten
+<code>NotSubmittedReason</code> values, such as
+<code>ServerDraining</code>, <code>NoActiveTurn</code>,
+<code>ActiveTurnNotSteerable</code>, and <code>EmptyInput</code>.</p>
+<p>The doc comment on <code>TurnInputSubmission</code> limits the
+promise: <code>Started</code> and <code>Steered</code> “do not wait for
+user-prompt hooks, updating the in-memory model context, rollout
+persistence, or sampling.” The reply reports a routing decision only,
+and dropping the waiter does not retract a queued call. <a
+href="ch05-turn-loop.html">Chapter 5</a> shows what <code>admit</code>
+does on each branch.</p>
+<h2 id="why-this-shape">Why this shape</h2>
+<p>Three patterns carry the design. The <strong>actor with a submission
+queue</strong> solves ordering: one task owns dispatch, callers hold
+cheap <code>SessionIo</code> clones, and at 512 queued submissions
+<code>submit</code> waits. Its cost is that a slow handler delays every
+later command. The <strong>event stream</strong> solves fan-out and
+replay: because <code>send_event</code> writes each event to the rollout
+before delivery, a resumed thread can rebuild what a client saw.
+<strong>Typed items</strong> solve protocol growth: a new kind of work
+needs one new <code>TurnItem</code> variant, not a new event pair in
+every client. Keeping both layers costs duplicate traffic until the
+older consumers migrate.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong>
+<code>ThreadManager</code>, <code>CodexThread</code>,
+<code>SessionIo</code>, and <code>submission_loop</code>: IMPLEMENTED.
+Typed items with the <code>HasLegacyEvent</code> fan-out: IMPLEMENTED;
+both event layers are sent on every turn.
+<code>Feature::WakeOnAgentMessages</code> (UNDER DEVELOPMENT, off by
+default) lets agent mail wake an idle session from the loop’s mailbox
+branch. Read in code, not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A call returns <code>InternalAgentDied</code></td>
+<td>The loop ended or the oneshot reply was dropped</td>
+<td><code>SessionIo::submit_turn_input</code>; has
+<code>session_loop_termination</code> resolved?</td>
+</tr>
+<tr>
+<td>Thread start fails with
+<code>SessionConfiguredNotFirstEvent</code></td>
+<td>Startup emitted another event first</td>
+<td><code>finalize_thread_spawn</code></td>
+</tr>
+<tr>
+<td>Start fails with “thread … is already running”</td>
+<td>The <code>ThreadId</code> is already registered</td>
+<td><code>ThreadRegistryState.threads</code>; remove the old entry
+first</td>
+</tr>
+<tr>
+<td><code>remove_thread_for_client</code> returns an error</td>
+<td>The thread is an internal worker</td>
+<td><code>session_source.is_internal()</code></td>
+</tr>
+<tr>
+<td>Shutdown report lists threads as <code>timed_out</code></td>
+<td>A loop did not finish within the timeout</td>
+<td><code>shutdown_all_threads_bounded</code>; the thread stays
+registered</td>
+</tr>
+<tr>
+<td>A client sees each command twice in two shapes</td>
+<td>It handles both items and older events</td>
+<td>Choose <code>ItemStarted</code>/<code>ItemCompleted</code> or the
+older pairs, not both</td>
+</tr>
+<tr>
+<td>Memory grows while a client is idle</td>
+<td>Nobody reads the unbounded event channel</td>
+<td><code>CodexThread::queued_event_count</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where it lives</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Thread manager</td>
+<td><code>codex:codex-rs/core/src/thread_manager.rs</code></td>
+<td><code>pub struct ThreadManager</code></td>
+</tr>
+<tr>
+<td>Registration</td>
+<td><code>codex:codex-rs/core/src/thread_manager.rs</code></td>
+<td><code>async fn finalize_thread_spawn</code></td>
+</tr>
+<tr>
+<td>Thread handle</td>
+<td><code>codex:codex-rs/core/src/codex_thread.rs</code></td>
+<td><code>pub struct CodexThread</code></td>
+</tr>
+<tr>
+<td>Queue endpoints</td>
+<td><code>codex:codex-rs/core/src/session/mod.rs</code></td>
+<td><code>pub(crate) struct SessionIo</code></td>
+</tr>
+<tr>
+<td>Queue item</td>
+<td><code>codex:codex-rs/core/src/session/submission.rs</code></td>
+<td><code>pub(crate) enum SubmissionOp</code></td>
+</tr>
+<tr>
+<td>Dispatcher</td>
+<td><code>codex:codex-rs/core/src/session/handlers.rs</code></td>
+<td><code>pub(super) async fn submission_loop</code></td>
+</tr>
+<tr>
+<td>Commands and events</td>
+<td><code>codex:codex-rs/protocol/src/protocol.rs</code></td>
+<td><code>pub enum EventMsg</code></td>
+</tr>
+<tr>
+<td>Typed items</td>
+<td><code>codex:codex-rs/protocol/src/items.rs</code></td>
+<td><code>pub enum TurnItem</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>What must the first event of a new session be, and why does
+the manager check it?</strong><br />
+<code>SessionConfigured</code> with the empty
+<code>INITIAL_SUBMIT_ID</code>; it carries the thread’s real
+configuration, and anything else means startup broke.</p>
+<p><strong>Why can a slow <code>Op</code> handler hurt
+interrupts?</strong><br />
+<code>submission_loop</code> awaits each handler before the next
+submission, so long work must leave the loop or it delays
+<code>Op::Interrupt</code>.</p>
+<p><strong>Why is the submission channel bounded and the event channel
+unbounded?</strong><br />
+The bound gives back-pressure on callers; an unbounded event channel
+keeps a slow client from blocking the engine inside a turn.</p>
+<p><strong>What does Codex send when a command item
+completes?</strong><br />
+<code>ItemCompleted</code> with a <code>CommandExecution</code> item,
+then the older <code>ExecCommandEnd</code> produced by
+<code>HasLegacyEvent</code>.</p>
+<p><strong>Why is user input a <code>SubmissionOp::TurnInput</code> and
+not an <code>Op</code>?</strong><br />
+It carries a oneshot reply that tells the caller whether the input
+started a turn, steered one, or was not submitted.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch03-one-turn.html">&larr; 3. One Turn, End to End</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch05-turn-loop.html">5. The Turn Loop &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

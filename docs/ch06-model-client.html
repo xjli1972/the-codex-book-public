@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6. Talking to the Model | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch05-turn-loop.html">&larr; 5. The Turn Loop</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch07-context-window.html">7. Building the Context Window &rarr;</a></nav>
+<main>
+<h1 id="talking-to-the-model">6. Talking to the Model</h1>
+<div class="bigidea">
+<p>Codex treats the model as a stateless function. Every sampling
+request carries the whole conversation, rebuilt from local history, with
+<code>store: false</code>, so the server never has to remember anything.
+Two types share the work: <code>ModelClient</code> lives for a session
+and builds requests, and <code>ModelClientSession</code> lives for one
+turn and owns the transport, which can shrink a WebSocket request to a
+suffix when the new input extends the last one.</p>
+</div>
+<p><a href="ch05-turn-loop.html">Chapter 5</a> showed the turn loop
+deciding when to call the model. This chapter covers the call itself:
+what goes on the wire, which transport carries it, how the streamed
+reply becomes typed events, and what happens when the stream breaks. It
+ends with the two registries that feed every request, the providers and
+the model catalog.</p>
+<p>One constraint shapes the rest. Codex asks the server not to store
+responses, so the client carries the conversation itself. That choice
+explains why requests grow with history, why prompt caching matters, and
+why the WebSocket transport works to send only what is new.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch06-model-client.png"
+alt="The turn loop hands a Prompt to the turn’s ModelClientSession, which asks the session’s ModelClient to build a ResponsesApiRequest; the request goes out over a WebSocket as a suffix with a previous response ID, or over HTTP as a full POST; the model server streams events back through codex-api, which turns each into a typed ResponseEvent for the turn loop; on an error the turn loop asks the client session to retry or fall back to HTTP." />
+<figcaption aria-hidden="true">The turn loop hands a Prompt to the
+turn’s ModelClientSession, which asks the session’s ModelClient to build
+a ResponsesApiRequest; the request goes out over a WebSocket as a suffix
+with a previous response ID, or over HTTP as a full POST; the model
+server streams events back through codex-api, which turns each into a
+typed ResponseEvent for the turn loop; on an error the turn loop asks
+the client session to retry or fall back to HTTP.</figcaption>
+</figure>
+<p>Read the diagram top to bottom. The turn loop builds a
+<code>Prompt</code> from normalized history and the visible tools, and
+passes it to the turn’s <code>ModelClientSession</code>. The session
+asks the long-lived <code>ModelClient</code> to turn the prompt into a
+<code>ResponsesApiRequest</code>. If the provider supports WebSockets,
+the session sends a <code>response.create</code> frame, often carrying
+only the new items and a <code>previous_response_id</code>; otherwise it
+sends a full <code>POST /responses</code> and reads server-sent events
+(SSE). Either way, <code>codex-api</code> parses each wire event into
+one <code>ResponseEvent</code> and hands it to the turn loop. The last
+arrow is the failure path: <code>handle_response_stream_error</code>
+decides between a retry, a switch to HTTP, and giving up.</p>
+<h2 id="two-clients-two-lifetimes">Two clients, two lifetimes</h2>
+<p><code>ModelClient</code> in <code>codex-rs/core/src/client.rs</code>
+is session-scoped. Its doc comment says it holds “auth, provider
+selection, thread id, and transport fallback state”. The shared parts
+live behind an <code>Arc&lt;ModelClientState&gt;</code>, so clones are
+cheap and share one provider, one <code>disable_websockets</code> flag,
+and one cached WebSocket connection.</p>
+<p><code>ModelClientSession</code> is turn-scoped.
+<code>ModelClient::new_session</code> creates one per turn without any
+network I/O; the socket opens lazily on the first request. The session
+caches the last full request, a receiver for the last response, and the
+<code>x-codex-turn-state</code> sticky-routing token that the server
+returns on the first response of a turn. The doc comment is explicit
+about the contract: reusing a session across turns “would replay the
+previous turn’s sticky-routing token into the next turn, which violates
+the client/server contract and can cause routing bugs.”</p>
+<p>This split is a scoped-state pattern. Per-turn settings, such as the
+model and reasoning effort, are arguments to <code>stream</code>, not
+stored state, so the turn lifetime stays visible at each call site.</p>
+<p>The input to both is <code>Prompt</code>, defined in
+<code>codex-rs/core/src/client_common.rs</code>:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">struct</span> Prompt <span class="op">{</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Conversation context input items.</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span> input<span class="op">:</span> <span class="dt">Vec</span><span class="op">&lt;</span>ResponseItem<span class="op">&gt;,</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Tool definitions to inject into this request, empty when supplied by history.</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span>(<span class="kw">crate</span>) tools<span class="op">:</span> Arc<span class="op">&lt;</span>[ToolSpec]<span class="op">&gt;,</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Whether parallel tool calls are permitted for this prompt.</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span>(<span class="kw">crate</span>) parallel_tool_calls<span class="op">:</span> <span class="dt">bool</span><span class="op">,</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span> base_instructions<span class="op">:</span> BaseInstructions<span class="op">,</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span> output_schema<span class="op">:</span> <span class="dt">Option</span><span class="op">&lt;</span>Value<span class="op">&gt;,</span></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span> output_schema_strict<span class="op">:</span> <span class="dt">bool</span><span class="op">,</span></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span>(<span class="kw">crate</span>) prompt_cache_ttl<span class="op">:</span> <span class="dt">Option</span><span class="op">&lt;</span><span class="kw">crate</span><span class="pp">::</span>PromptCacheTtl<span class="op">&gt;,</span></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>    <span class="kw">pub</span>(<span class="kw">crate</span>) cyber_access_program<span class="op">:</span> <span class="dt">Option</span><span class="op">&lt;</span><span class="pp">codex_protocol::turn_input::</span>CyberAccessProgram<span class="op">&gt;,</span></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>The excerpt drops serde attributes and two doc comments.
+<code>build_prompt</code> in <code>core/src/session/turn.rs</code> fills
+it: <code>input</code> comes from
+<code>ContextManager::for_prompt</code> (Chapter 7) and
+<code>tools</code> from the tool router (Chapter 9).</p>
+<h2 id="the-shape-of-a-request">The shape of a request</h2>
+<p><code>ModelClient::build_responses_request</code> turns a
+<code>Prompt</code> plus per-turn settings into a
+<code>ResponsesApiRequest</code>. Several fields are fixed.
+<code>tool_choice</code> is always <code>"auto"</code>,
+<code>store</code> is always <code>false</code>, and <code>stream</code>
+is always <code>true</code>. The table lists the rest.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Field</th>
+<th>What Codex sends</th>
+<th>Rule in <code>build_responses_request</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>input</code></td>
+<td>Prompt items, base instructions first</td>
+<td>Spliced at index 0 as a <code>developer</code> message</td>
+</tr>
+<tr>
+<td><code>tools</code></td>
+<td>Tool JSON, or omitted</td>
+<td>Omitted for Responses Lite models</td>
+</tr>
+<tr>
+<td><code>parallel_tool_calls</code></td>
+<td><code>true</code> or <code>false</code></td>
+<td>Prompt allows it and model is not Lite</td>
+</tr>
+<tr>
+<td><code>reasoning</code></td>
+<td>effort, summary, context</td>
+<td>See below</td>
+</tr>
+<tr>
+<td><code>include</code></td>
+<td><code>reasoning.encrypted_content</code></td>
+<td>Always; one more entry on OpenAI with replay</td>
+</tr>
+<tr>
+<td><code>text</code></td>
+<td>verbosity, output schema</td>
+<td>Verbosity only if the model supports it</td>
+</tr>
+<tr>
+<td><code>service_tier</code></td>
+<td>tier ID or omitted</td>
+<td>Model must list it; Bedrock must advertise it</td>
+</tr>
+<tr>
+<td><code>prompt_cache_key</code></td>
+<td>session-derived key</td>
+<td>Policy <code>PromptCacheKey</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="base-instructions-travel-as-a-message">Base instructions travel
+as a message</h3>
+<p>The request struct has no <code>instructions</code> field. When
+<code>prompt.base_instructions.text</code> is not empty, the builder
+wraps it in <code>BaseInstructionsFragment</code>, which renders with
+role <code>"developer"</code> and content kind
+<code>model.base_instructions</code>, and splices it in front of
+<code>input</code>. The model therefore sees the base prompt as the
+first developer message of every request.</p>
+<p>Most models in the bundled catalog set
+<code>use_responses_lite</code>. For those models the builder does not
+send a <code>tools</code> array; it wraps the tool list in a
+<code>ResponseItem::AdditionalTools</code> item with role
+<code>developer</code>, placed ahead of the base instructions. When the
+<code>incremental_tools</code> feature is on (STABLE, on by default), a
+new context window goes further: it records the base instructions and
+the tool declarations in history as prefix items, and
+<code>build_prompt</code> sends empty base instructions. The wire result
+is the same leading developer content, but now it lives in history and
+only changes by diff (Chapter 7).</p>
+<h3 id="reasoning-verbosity-and-tiers">Reasoning, verbosity, and
+tiers</h3>
+<p><code>build_reasoning</code> fills three fields. The effort is the
+configured value, or else the model’s
+<code>default_reasoning_level</code>, passed through
+<code>ModelInfo::resolve_reasoning_effort</code>. That resolver maps
+<code>Ultra</code> to the model’s
+<code>multi_agent_reasoning_effort</code>, else <code>Max</code>, else
+the highest other supported level, else <code>Medium</code>; it sends
+<code>Persistent</code> as the string <code>"disabled"</code>. The
+summary is sent only when the provider capability
+<code>reasoning_summaries</code> is true, the model sets
+<code>supports_reasoning_summary_parameter</code>, and the configured
+summary is not <code>none</code>. The <code>context</code> field is
+<code>all_turns</code> for Responses Lite models and omitted otherwise;
+the code comment says the server default is
+<code>current_turn</code>.</p>
+<p>Verbosity goes into <code>text</code> only when the model sets
+<code>support_verbosity</code>. A configured
+<code>model_verbosity</code> on any other model logs a warning and is
+dropped. <code>service_tier_for_request</code> drops the default tier
+and any tier the model does not list, and
+<code>provider_allows_service_tier</code> also requires Amazon Bedrock
+models to advertise the tier.</p>
+<p>Two rules protect non-OpenAI providers. The builder strips encrypted
+content from every item except <code>Reasoning</code>,
+<code>Compaction</code>, and <code>ContextCompaction</code>, and clears
+encrypted function arguments. The second <code>include</code> entry,
+<code>output.encrypted_content</code>, is added only when the
+<code>output_token_replay</code> feature is on and the provider is
+OpenAI.</p>
+<p><code>ResponsesApiRequest</code> in
+<code>codex-rs/codex-api/src/common.rs</code> declares
+<code>model</code>, <code>stream</code>, and <code>service_tier</code>
+first. Its comment gives the reason: serde writes fields in declaration
+order, and “gateways may inspect request bodies incrementally before
+potentially multi-megabyte input.” Field order is part of the
+contract.</p>
+<h3 id="a-first-request-reconstructed">A first request,
+reconstructed</h3>
+<p>The body below is reconstructed from the builder and from assertions
+in <code>core/tests/suite/client.rs</code>, which check the path
+<code>/v1/responses</code>, <code>store: false</code>, and a
+<code>prompt_cache_key</code> equal to the session ID. It assumes the
+bundled <code>gpt-5.5</code> entry, which is not a Responses Lite model,
+so it shows a <code>tools</code> array. Text is shortened.</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;model&quot;</span><span class="fu">:</span> <span class="st">&quot;gpt-5.5&quot;</span><span class="fu">,</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;stream&quot;</span><span class="fu">:</span> <span class="kw">true</span><span class="fu">,</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;input&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>    <span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;message&quot;</span><span class="fu">,</span> <span class="dt">&quot;role&quot;</span><span class="fu">:</span> <span class="st">&quot;developer&quot;</span><span class="fu">,</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>     <span class="dt">&quot;content&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;input_text&quot;</span><span class="fu">,</span> <span class="dt">&quot;text&quot;</span><span class="fu">:</span> <span class="st">&quot;You are Codex, ...&quot;</span><span class="fu">}</span><span class="ot">]</span><span class="fu">}</span><span class="ot">,</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>    <span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;message&quot;</span><span class="fu">,</span> <span class="dt">&quot;role&quot;</span><span class="fu">:</span> <span class="st">&quot;developer&quot;</span><span class="fu">,</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>     <span class="dt">&quot;content&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;input_text&quot;</span><span class="fu">,</span> <span class="dt">&quot;text&quot;</span><span class="fu">:</span> <span class="st">&quot;&lt;permissions instructions&gt;...&quot;</span><span class="fu">}</span><span class="ot">]</span><span class="fu">}</span><span class="ot">,</span></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>    <span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;message&quot;</span><span class="fu">,</span> <span class="dt">&quot;role&quot;</span><span class="fu">:</span> <span class="st">&quot;user&quot;</span><span class="fu">,</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>     <span class="dt">&quot;content&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;input_text&quot;</span><span class="fu">,</span> <span class="dt">&quot;text&quot;</span><span class="fu">:</span> <span class="st">&quot;&lt;environment_context&gt;...&quot;</span><span class="fu">}</span><span class="ot">]</span><span class="fu">}</span><span class="ot">,</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>    <span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;message&quot;</span><span class="fu">,</span> <span class="dt">&quot;role&quot;</span><span class="fu">:</span> <span class="st">&quot;user&quot;</span><span class="fu">,</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>     <span class="dt">&quot;content&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="fu">{</span><span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;input_text&quot;</span><span class="fu">,</span> <span class="dt">&quot;text&quot;</span><span class="fu">:</span> <span class="st">&quot;hello&quot;</span><span class="fu">}</span><span class="ot">]</span><span class="fu">}</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a>  <span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;tools&quot;</span><span class="fu">:</span> <span class="ot">[</span> <span class="er">...</span> <span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;tool_choice&quot;</span><span class="fu">:</span> <span class="st">&quot;auto&quot;</span><span class="fu">,</span></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;parallel_tool_calls&quot;</span><span class="fu">:</span> <span class="kw">true</span><span class="fu">,</span></span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;reasoning&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;effort&quot;</span><span class="fu">:</span> <span class="st">&quot;medium&quot;</span><span class="fu">},</span></span>
+<span id="cb2-18"><a href="#cb2-18" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;store&quot;</span><span class="fu">:</span> <span class="kw">false</span><span class="fu">,</span></span>
+<span id="cb2-19"><a href="#cb2-19" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;include&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;reasoning.encrypted_content&quot;</span><span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb2-20"><a href="#cb2-20" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;prompt_cache_key&quot;</span><span class="fu">:</span> <span class="st">&quot;&lt;session id&gt;&quot;</span><span class="fu">,</span></span>
+<span id="cb2-21"><a href="#cb2-21" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;text&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;verbosity&quot;</span><span class="fu">:</span> <span class="st">&quot;low&quot;</span><span class="fu">},</span></span>
+<span id="cb2-22"><a href="#cb2-22" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;client_metadata&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;session_id&quot;</span><span class="fu">:</span> <span class="st">&quot;...&quot;</span><span class="fu">,</span> <span class="dt">&quot;thread_id&quot;</span><span class="fu">:</span> <span class="st">&quot;...&quot;</span><span class="fu">,</span> <span class="dt">&quot;turn_id&quot;</span><span class="fu">:</span> <span class="st">&quot;...&quot;</span><span class="fu">}</span></span>
+<span id="cb2-23"><a href="#cb2-23" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<p>The catalog gives <code>gpt-5.5</code> default effort
+<code>medium</code>, verbosity <code>low</code>, and summary
+<code>none</code>, so <code>reasoning</code> has no
+<code>summary</code>. The test helper
+<code>assert_codex_client_metadata</code> also checks
+<code>x-codex-installation-id</code> and
+<code>x-codex-turn-metadata</code> in <code>client_metadata</code>.</p>
+<h3 id="why-codex-resends-everything">Why Codex resends everything</h3>
+<p>With <code>store</code> false, the request asks the server not to
+keep the response for later reference. The HTTP request struct has no
+<code>previous_response_id</code> field at all; only the WebSocket frame
+has one, and the client uses it only to continue from the last response
+on the same socket session. Codex therefore keeps the full conversation
+in its own <code>ContextManager</code>. The reasoning items it replays
+come back as <code>reasoning.encrypted_content</code>, which is why that
+<code>include</code> entry is unconditional: the model can see its
+earlier reasoning without the client being able to read it. This design
+also suits accounts with zero data retention (ZDR); the code never names
+ZDR, so that benefit is an inference.</p>
+<p>Resending is affordable because of prompt caching.
+<code>PromptCacheKey</code> in <code>core/src/thread_manager.rs</code>
+has three variants: <code>SessionDerived</code> (the default),
+<code>Custom(String)</code>, and <code>Omit</code>. The session-derived
+key is a configured override, or
+<code>"{source}:{parent_thread_id}"</code> for internal sessions with a
+parent, or else the session ID. The test
+<code>overrides_turn_context_but_keeps_cached_prefix_and_key_constant</code>
+in <code>core/tests/suite/prompt_caching.rs</code> asserts that the key
+stays the same across turn overrides and that the first request is an
+exact prefix of the second. That prefix property is the reason <a
+href="ch07-context-window.html">Chapter 7</a>’s context machinery
+appends diffs instead of editing earlier items. Usage reports show the
+payoff: <code>TokenUsage</code> carries
+<code>cached_input_tokens</code>, and <code>blended_total</code> counts
+only non-cached input plus output.</p>
+<h2 id="two-transports">Two transports</h2>
+<p><code>ModelClientSession::open_model_response</code> matches on the
+provider’s <code>wire_api</code>, which has one variant,
+<code>Responses</code>. If <code>responses_websocket_enabled</code>
+returns true, it tries the WebSocket path first. That function requires
+the provider flag <code>supports_websockets</code> and an unset session
+flag <code>disable_websockets</code>. The built-in OpenAI provider sets
+the flag; the cloud and local providers do not.</p>
+<h3 id="http-with-server-sent-events">HTTP with server-sent events</h3>
+<p>The HTTP path sends <code>POST /responses</code> with
+<code>Accept: text/event-stream</code>.
+<code>responses_request_compression</code> turns on zstd body
+compression only when the <code>enable_request_compression</code>
+feature is on, the auth uses the Codex backend, and the provider is
+OpenAI. Below the stream layer, <code>codex-client</code> retries the
+HTTP request itself: <code>to_api_provider</code> sets
+<code>max_attempts</code> to <code>request_max_retries()</code> (default
+4), a 200 ms base delay, retries for 5xx responses and transport errors,
+and no retry for HTTP 429.</p>
+<h3 id="websocket-and-incremental-requests">WebSocket and incremental
+requests</h3>
+<p>The WebSocket URL is the same path with <code>http</code> mapped to
+<code>ws</code> and <code>https</code> to <code>wss</code>, and the
+handshake carries the beta header value
+<code>responses_websockets=2026-02-06</code>. The point of the socket is
+continuation. Before each send, <code>prepare_websocket_request</code>
+calls <code>get_incremental_items</code>, in
+<code>core/src/client.rs</code>:</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> response_items <span class="op">=</span> <span class="op">&amp;</span>last_response<span class="op">.</span>items_added<span class="op">;</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> previous_items <span class="op">=</span> previous_request<span class="op">.</span>input<span class="op">.</span>iter()<span class="op">.</span>chain(response_items)<span class="op">;</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> <span class="kw">mut</span> current_items <span class="op">=</span> request<span class="op">.</span>input<span class="op">.</span>iter()<span class="op">;</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> previous <span class="kw">in</span> previous_items <span class="op">{</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">let</span> <span class="cn">Some</span>(current) <span class="op">=</span> current_items<span class="op">.</span>next() <span class="cf">else</span> <span class="op">{</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="cn">Err</span>(<span class="pp">NonIncrementalReason::</span>InputShortened <span class="op">{</span></span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>            previous<span class="op">:</span> previous<span class="op">.</span>item_type()<span class="op">,</span></span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span>)<span class="op">;</span></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>    <span class="op">};</span></span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">!</span>response_items_equal_ignoring_internal_metadata(previous<span class="op">,</span> current) <span class="op">{</span></span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="cn">Err</span>(<span class="pp">NonIncrementalReason::</span>InputMismatch <span class="op">{</span></span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>            previous<span class="op">:</span> previous<span class="op">.</span>item_type()<span class="op">,</span></span>
+<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>            current<span class="op">:</span> current<span class="op">.</span>item_type()<span class="op">,</span></span>
+<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span>)<span class="op">;</span></span>
+<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a><span class="cn">Ok</span>(current_items<span class="op">.</span>cloned()<span class="op">.</span>collect())</span></code></pre></div>
+<p>The rule is simple. The previous request’s input plus the items the
+server returned must be an exact prefix of the new input, and every
+non-input field must match. If so, the frame carries
+<code>previous_response_id</code> and only the remaining items. If not,
+the frame carries the full input. Each outcome is counted with a bounded
+reason label, such as <code>no_previous_request</code>,
+<code>input_shortened</code>, or <code>input_mismatch</code>, never with
+request contents. A turn can also prewarm the socket with a
+<code>response.create</code> that sets <code>generate=false</code>, so
+the first real request can continue from it.</p>
+<h3 id="the-fallback-rule">The fallback rule</h3>
+<p>The downgrade to HTTP is one-way per session.
+<code>ModelClient::force_http_fallback</code> sets
+<code>disable_websockets</code> with an atomic swap, logs the reason,
+and counts <code>codex.transport.fallback_to_http</code>. Three things
+trigger it: a handshake answered with HTTP 426 Upgrade Required, an
+error whose retry policy is <code>FallBackToHttp</code> (today only
+<code>WebsocketMessageTooLarge</code>), and a stream that has used up
+its retry budget on WebSocket. After a switch caused by a stream error,
+the user sees the warning “Falling back from WebSockets to HTTPS
+transport.” and the retry counter starts again at zero; a 426 handshake
+switches without that warning.</p>
+<h2 id="from-stream-to-items">From stream to items</h2>
+<p>Both transports feed the same parser.
+<code>process_responses_event</code> in
+<code>codex-rs/codex-api/src/sse/responses.rs</code> maps each wire
+event type to at most one <code>ResponseEvent</code>.</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Wire event</th>
+<th><code>ResponseEvent</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>response.created</code></td>
+<td><code>Created</code></td>
+</tr>
+<tr>
+<td><code>response.output_item.added</code> / <code>.done</code></td>
+<td><code>OutputItemAdded</code> / <code>OutputItemDone</code></td>
+</tr>
+<tr>
+<td><code>response.output_text.delta</code></td>
+<td><code>OutputTextDelta</code></td>
+</tr>
+<tr>
+<td><code>response.reasoning_summary_text.delta</code></td>
+<td><code>ReasoningSummaryDelta</code></td>
+</tr>
+<tr>
+<td><code>response.completed</code></td>
+<td><code>Completed</code> with usage and <code>end_turn</code></td>
+</tr>
+<tr>
+<td><code>response.failed</code></td>
+<td>an <code>ApiError</code></td>
+</tr>
+</tbody>
+</table>
+<p>Some events, such as <code>response.in_progress</code>, are ignored
+on purpose. A <code>response.incomplete</code> event with reason
+<code>interrupted</code> becomes a completion with
+<code>end_turn: Some(false)</code>, reason <code>content_filter</code>
+becomes <code>ApiError::ContentFilter</code>, and any other reason
+becomes <code>ResponseIncomplete</code> with the partial output.
+Response headers produce events too: <code>OpenAI-Model</code> becomes
+<code>ServerModel</code>, rate-limit headers become
+<code>RateLimits</code>, <code>X-Models-Etag</code> becomes
+<code>ModelsEtag</code>, and <code>x-reasoning-included</code> becomes
+<code>ServerReasoningIncluded</code>.</p>
+<p>The SSE loop wraps every read in the provider’s idle timeout, 300,000
+ms by default, and reports “idle timeout waiting for SSE” when it
+expires. A stream that ends before <code>response.completed</code> is an
+error too. A line that is not valid JSON is logged and skipped. Events
+reach the turn loop through a 1,600-slot channel.</p>
+<p>In the turn loop, <code>try_run_sampling_request</code> consumes the
+events. <code>OutputItemDone</code> goes to
+<code>handle_output_item_done</code>, which records the item in history
+and, if the tool router recognizes a tool call, queues the tool future
+and sets <code>needs_follow_up</code>. <code>Completed</code> records
+token usage with <code>record_token_usage_info</code>. <a
+href="ch05-turn-loop.html">Chapter 5</a> follows what the loop does
+next.</p>
+<h2 id="errors-and-retries">Errors and retries</h2>
+<h3 id="mapping-provider-errors">Mapping provider errors</h3>
+<p>Terminal provider codes are classified once, in
+<code>parse_terminal_provider_error</code> in
+<code>codex-rs/codex-api/src/error.rs</code>, and retryable failures in
+<code>parse_failed_response</code>. The table shows the main codes.</p>
+<table>
+<thead>
+<tr>
+<th>Provider code</th>
+<th>Error</th>
+<th>Retried?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>context_length_exceeded</code></td>
+<td><code>ContextWindowExceeded</code></td>
+<td>Never</td>
+</tr>
+<tr>
+<td><code>insufficient_quota</code></td>
+<td><code>QuotaExceeded</code></td>
+<td>Never</td>
+</tr>
+<tr>
+<td><code>server_is_overloaded</code></td>
+<td><code>ServerOverloaded</code></td>
+<td>Only with server delay</td>
+</tr>
+<tr>
+<td><code>rate_limit_exceeded</code>, <code>slow_down</code></td>
+<td><code>RateLimitExceeded</code></td>
+<td>Backoff</td>
+</tr>
+<tr>
+<td>any other failed code</td>
+<td><code>Retryable</code></td>
+<td>Backoff</td>
+</tr>
+</tbody>
+</table>
+<p>For rate limits without a <code>Retry-After</code> header,
+<code>try_parse_retry_delay</code> reads the delay out of the message
+with the case-insensitive pattern
+<code>(?i)try again in\s*(\d+(?:\.\d+)?)\s*(s|ms|seconds?)</code>. A
+test fixture with “Please try again in 11.054s.” yields an 11.054-second
+delay.</p>
+<h3 id="the-retry-policy-table">The retry policy table</h3>
+<p><code>CodexErr::retry_policy</code> in
+<code>codex-rs/protocol/src/error.rs</code> is a policy table: one match
+assigns every error variant one of four policies. <code>Never</code>
+covers context-window, quota, usage-limit, invalid-request, and
+content-policy errors, among others. <code>ServerDirected</code> covers
+<code>ServerOverloaded</code>, <code>PolicyCapacityUnavailable</code>,
+and <code>RetryLimit</code>, which retry only when the server gives a
+delay. <code>FallBackToHttp</code> covers
+<code>WebsocketMessageTooLarge</code>. <code>Backoff</code> covers
+stream, timeout, connection, internal-server, and unexpected-status
+errors. A new error variant cannot compile without a policy.</p>
+<h3 id="backoff">Backoff</h3>
+<p><code>CodexErr::retry_delay</code> returns the server’s delay when
+there is one, and otherwise calls <code>backoff</code> from
+<code>codex-rs/async-utils/src/backoff.rs</code>:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="d(n) = \left\lfloor 200 \cdot 2^{\max(n-1,\,0)} \cdot j \right\rfloor \ \text{ms}, \qquad j \sim U[0.9,\ 1.1) \tag{6.1}" style="vertical-align: -1.075ex; min-width: 64.396ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="3.281ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -975)"><g><g transform="translate(2856,0) translate(-2856,0)"><g transform="translate(0 975) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="11375.6 -975 1 1450"><g transform="matrix(1 0 0 -1 0 0)"><g><g><g><path d="M429 632L370 389C349 426 320 445 281 445C216 445 159 412 109 345C63 283 40 218 40 151C40 63 91-11 175-11C218-11 260 12 300 59C311 21 345-11 392-11C461-11 483 71 498 145C498 154 493 159 483 159C474 159 468 152 465 138C445 59 421 19 394 19C377 19 368 33 368 60C368 75 370 91 374 107L516 679L516 683C513 690 507 694 499 694C476 694 434 690 374 683C363 682 357 674 357 660C357 650 366 645 384 645C403 645 429 646 429 632M341 376C351 355 356 341 356 332C355 328 354 323 353 316L304 122C301 111 294 99 285 87C248 42 212 19 177 19C138 19 118 49 118 108C118 132 124 168 136 216C157 301 187 359 224 390C244 407 263 415 282 415C309 415 329 402 341 376Z"></path></g><g transform="translate(520,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(909,0)"><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g><g transform="translate(1509,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g><g transform="translate(2175.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(3231.6,0)"><g><path d="M444-475C462-475 471-466 471-447C471-428 462-419 444-419L243-419L243 947C243 966 234 975 216 975C198 975 189 966 189 947L189-475Z"></path></g><g transform="translate(499,0)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(500,0)"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(1000,0)"></path></g><g transform="translate(2221.2,0)"><path d="M192 250C192 279 168 303 139 303C110 303 86 279 86 250C86 221 110 197 139 197C168 197 192 221 192 250Z"></path></g><g transform="translate(2721.4,0)"><g><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path></g><g transform="translate(533,413) scale(0.707)"><g><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M483 91L483 150L451 150L451 91C451 52 440 32 419 32C399 32 387 57 387 77L387 274C387 309 383 335 376 353C352 412 283 448 213 448C136 448 60 405 60 333C60 300 77 283 110 283C143 283 159 299 159 332C159 361 144 378 113 381C135 406 168 419 211 419C273 419 311 362 311 297L311 264C233 259 174 247 133 228C66 197 32 154 32 97C32 71 42 49 61 32C93 3 137-11 193-11C252-11 294 14 320 65C327 27 355-6 398-6C451-6 483 36 483 91M200 18C154 18 116 52 116 98C116 191 213 231 311 236L311 141C311 74 267 18 200 18Z" transform="translate(833,0)"></path><path d="M418 3C441 4 474 3 516 0L516 38C463 38 443 39 422 67L292 235C335 288 364 324 380 343C408 375 447 392 498 393L498 431C470 429 442 428 414 428C377 428 344 429 315 431L315 393C334 391 344 382 344 366C344 357 339 346 330 334L272 262L198 357C193 364 190 369 190 372C190 385 202 392 225 393L225 431L114 428C88 427 56 428 17 431L17 393C53 393 76 390 86 385C96 380 112 363 134 334L229 210C180 147 150 109 139 96C107 57 65 38 12 38L12 0C49 3 77 4 98 3L195 0L195 38C176 41 167 50 167 65C167 69 168 74 170 79C176 92 203 126 251 183L323 89C334 75 340 65 343 59C343 46 331 39 307 38L307 0Z" transform="translate(1333,0)"></path></g><g transform="translate(1861,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(2250,0)"><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g><g transform="translate(2850,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(3628,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g><g transform="translate(4128,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(4406,0) scale(1.414)"><g></g></g><g transform="translate(4642.2,0)"><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z"></path></g><g transform="translate(5142.2,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g><g transform="translate(7437.8,0)"><path d="M192 250C192 279 168 303 139 303C110 303 86 279 86 250C86 221 110 197 139 197C168 197 192 221 192 250Z"></path></g><g transform="translate(7938,0)"><path d="M397 621C397 648 383 661 356 661C328 661 300 633 300 605C300 578 313 565 340 565C368 565 397 593 397 621M267 444C214 444 169 404 147 369C120 326 107 299 107 287C107 278 112 274 122 274C127 274 130 275 133 276C138 284 141 291 144 296C176 375 216 414 264 414C282 414 291 400 291 373C291 358 289 341 284 323L192-46C178-104 138-175 75-175C66-175 57-174 48-171C73-161 85-143 85-118C85-92 71-79 44-79C12-79-13-108-13-140C-13-184 30-205 77-205C120-205 160-190 197-160C232-131 254-94 265-51L356 311C359 324 361 337 361 349C361 404 322 444 267 444Z"></path></g><g transform="translate(8350,0)"><path d="M55-475L310-475L310 947C310 966 301 975 283 975C265 975 256 966 256 947L256-419L55-419C37-419 28-428 28-447C28-466 37-475 55-475Z"></path></g></g><g transform="translate(12247.2,0)"></g><g transform="translate(12579.2,0)"><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M360 130C360 206 308 254 205 274C158 283 128 294 112 305C96 316 88 332 88 351C88 398 123 421 193 421C261 421 298 383 303 306C304 298 309 294 319 294C330 294 336 303 336 321L336 420C336 439 331 448 321 448C310 448 295 430 285 422C260 439 229 448 193 448C104 448 33 408 33 323C33 289 47 260 76 237C111 208 144 202 207 191C272 178 305 149 305 104C305 47 270 18 199 18C130 18 86 64 67 155C64 168 59 175 50 175C39 175 33 165 33 146L33 17C33-2 38-11 48-11C51-11 56-8 64-1C82 15 74 12 92 30C121 3 157-11 199-11C294-11 360 38 360 130Z" transform="translate(833,0)"></path></g><g transform="translate(13806.2,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(14084.2,0)"></g><g transform="translate(16250.9,0)"><path d="M397 621C397 648 383 661 356 661C328 661 300 633 300 605C300 578 313 565 340 565C368 565 397 593 397 621M267 444C214 444 169 404 147 369C120 326 107 299 107 287C107 278 112 274 122 274C127 274 130 275 133 276C138 284 141 291 144 296C176 375 216 414 264 414C282 414 291 400 291 373C291 358 289 341 284 323L192-46C178-104 138-175 75-175C66-175 57-174 48-171C73-161 85-143 85-118C85-92 71-79 44-79C12-79-13-108-13-140C-13-184 30-205 77-205C120-205 160-190 197-160C232-131 254-94 265-51L356 311C359 324 361 337 361 349C361 404 322 444 267 444Z"></path></g><g transform="translate(16940.7,0)"><path d="M597 143C674 166 714 235 717 350C717 361 712 366 701 366C691 366 686 361 685 351C684 308 675 275 657 251C637 224 592 194 548 194C518 194 486 207 453 233C434 248 418 261 406 271C335 333 274 364 222 364C207 364 192 362 177 357C92 332 59 262 56 150C56 139 61 134 72 134C82 134 87 139 88 149C89 192 98 225 116 249C135 275 182 306 225 306C255 306 287 293 320 267C339 252 355 239 367 229C438 167 499 136 551 136C566 136 582 138 597 143Z"></path></g><g transform="translate(17991.5,0)"><path d="M642 680C623 680 559 683 540 683C525 683 518 675 518 659C518 650 525 645 539 644C582 644 603 631 603 605C603 599 602 592 600 585L511 232C496 175 467 126 424 84C377 39 325 17 269 17C195 17 152 67 152 141L153 150C153 169 156 191 163 217L259 602C264 623 273 636 286 641C292 643 309 644 338 644C364 644 375 644 375 668C375 678 369 683 358 683L231 680L104 683C88 683 81 674 81 659C81 652 84 647 89 646C99 645 107 644 112 644C143 643 161 641 166 640C171 639 173 636 173 631C173 629 172 622 169 611L74 230C69 211 67 192 67 172C67 57 150-22 265-22C330-22 390 3 445 54C498 102 532 158 548 223L636 574C649 625 677 643 739 644C753 645 760 653 760 668L760 672C757 679 752 683 743 683C724 683 661 680 642 680Z"></path></g><g transform="translate(18751.5,0)"><path d="M233-202L159-202L159 702L233 702C248 702 256 710 256 726C256 742 248 750 233 750L114 750L114-250L233-250C248-250 256-242 256-226C256-214 245-202 233-202Z"></path></g><g transform="translate(19029.5,0)"><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(500,0)"></path><path d="M116 140C83 140 67 123 67 89C67 14 128-22 207-22C287-22 351 18 398 99C437 166 457 243 457 329C457 456 434 546 388 599C349 644 304 666 253 666C194 666 145 645 106 602C63 557 42 503 42 440C42 379 60 327 96 284C134 238 183 215 242 215C294 215 334 243 361 299L361 286C361 177 342 103 303 63C272 30 239 14 206 14C166 14 137 23 118 42C149 42 165 60 165 91C165 119 144 140 116 140M243 246C204 246 175 266 155 306C144 329 138 374 138 439C138 504 145 548 158 573C180 613 212 633 253 633C294 633 324 608 343 558C354 531 361 485 361 420C361 333 322 246 243 246Z" transform="translate(778,0)"></path></g><g transform="translate(20307.5,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(20752.1,0)"></g><g transform="translate(21084.1,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(500,0)"></path><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z" transform="translate(778,0)"></path></g><g transform="translate(22362.1,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2056 -975 1 1450"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:6.1"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(500,0)"></path><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z" transform="translate(778,0)"></path></g><g transform="translate(1667,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="d(n)" style="vertical-align: -0.561ex;" xmlns="http://www.w3.org/2000/svg" width="4.294ex" height="2.253ex" role="img" focusable="false" viewBox="0 -748 1898 996"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M429 632L370 389C349 426 320 445 281 445C216 445 159 412 109 345C63 283 40 218 40 151C40 63 91-11 175-11C218-11 260 12 300 59C311 21 345-11 392-11C461-11 483 71 498 145C498 154 493 159 483 159C474 159 468 152 465 138C445 59 421 19 394 19C377 19 368 33 368 60C368 75 370 91 374 107L516 679L516 683C513 690 507 694 499 694C476 694 434 690 374 683C363 682 357 674 357 660C357 650 366 645 384 645C403 645 429 646 429 632M341 376C351 355 356 341 356 332C355 328 354 323 353 316L304 122C301 111 294 99 285 87C248 42 212 19 177 19C138 19 118 49 118 108C118 132 124 168 136 216C157 301 187 359 224 390C244 407 263 415 282 415C309 415 329 402 341 376Z"></path></g><g transform="translate(520,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(909,0)"><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g><g transform="translate(1509,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>
+is the delay before retry
+<span class="math inline"><svg aria-label="n" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.357ex" height="1.025ex" role="img" focusable="false" viewBox="0 -442 600 453"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g></g></g></svg></span>,
+<span class="math inline"><svg aria-label="n" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.357ex" height="1.025ex" role="img" focusable="false" viewBox="0 -442 600 453"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g></g></g></svg></span>
+starts at 1 for the first retry, 200 is <code>INITIAL_DELAY_MS</code>, 2
+is <code>BACKOFF_FACTOR</code>, and
+<span class="math inline"><svg aria-label="j" style="vertical-align: -0.464ex;" xmlns="http://www.w3.org/2000/svg" width="0.932ex" height="1.959ex" role="img" focusable="false" viewBox="0 -661 412 866"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M397 621C397 648 383 661 356 661C328 661 300 633 300 605C300 578 313 565 340 565C368 565 397 593 397 621M267 444C214 444 169 404 147 369C120 326 107 299 107 287C107 278 112 274 122 274C127 274 130 275 133 276C138 284 141 291 144 296C176 375 216 414 264 414C282 414 291 400 291 373C291 358 289 341 284 323L192-46C178-104 138-175 75-175C66-175 57-174 48-171C73-161 85-143 85-118C85-92 71-79 44-79C12-79-13-108-13-140C-13-184 30-205 77-205C120-205 160-190 197-160C232-131 254-94 265-51L356 311C359 324 361 337 361 349C361 404 322 444 267 444Z"></path></g></g></g></svg></span>
+is a uniform jitter factor. Before jitter, the five default stream
+retries wait 200, 400, 800, 1,600, and 3,200 ms; the book computed these
+from the constants. <code>handle_response_stream_error</code> in
+<code>core/src/responses_retry.rs</code> sleeps until the server’s
+retry-after deadline if present, else until now plus
+<span class="math inline"><svg aria-label="d(n)" style="vertical-align: -0.561ex;" xmlns="http://www.w3.org/2000/svg" width="4.294ex" height="2.253ex" role="img" focusable="false" viewBox="0 -748 1898 996"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M429 632L370 389C349 426 320 445 281 445C216 445 159 412 109 345C63 283 40 218 40 151C40 63 91-11 175-11C218-11 260 12 300 59C311 21 345-11 392-11C461-11 483 71 498 145C498 154 493 159 483 159C474 159 468 152 465 138C445 59 421 19 394 19C377 19 368 33 368 60C368 75 370 91 374 107L516 679L516 683C513 690 507 694 499 694C476 694 434 690 374 683C363 682 357 674 357 660C357 650 366 645 384 645C403 645 429 646 429 632M341 376C351 355 356 341 356 332C355 328 354 323 353 316L304 122C301 111 294 99 285 87C248 42 212 19 177 19C138 19 118 49 118 108C118 132 124 168 136 216C157 301 187 359 224 390C244 407 263 415 282 415C309 415 329 402 341 376Z"></path></g><g transform="translate(520,0)"><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(909,0)"><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g><g transform="translate(1509,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></span>,
+and shows “Reconnecting… n/5” in the client. In release builds it hides
+the first notice when WebSockets are on, to reduce noise from routine
+reconnects.</p>
+<p>One feature changes this for lost connections. With
+<code>unbounded_connection_retries</code> on, a
+<code>ConnectionFailed</code> error during a sampling request retries
+forever, except for internal sessions and Bedrock, with the message
+“Reconnecting… waiting for network”:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="c_1 = 5\ \text{s}, \qquad c_{k+1} = \min\left(2\,c_k,\ 60\ \text{s}\right) \tag{6.2}" style="vertical-align: -0.566ex; min-width: 48.356ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="2.262ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -750)"><g><g transform="translate(2856,0) translate(-2856,0)"><g transform="translate(0 750) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="7830.6 -750 1 1000"><g transform="matrix(1 0 0 -1 0 0)"><g><g><g><g><path d="M328 325C328 300 341 287 368 287C404 287 427 318 427 354C427 410 368 442 308 442C239 442 176 412 122 353C68 294 41 229 41 159C41 61 106-11 204-11C257-11 304 2 345 27C379 48 404 69 420 90C427 99 430 106 430 109C430 120 425 126 414 126C409 126 404 122 398 114C365 70 324 42 277 30C246 22 223 18 206 18C149 18 121 53 121 122C121 184 150 274 174 317C198 361 249 413 308 413C346 413 372 402 386 381C355 378 328 358 328 325Z"></path></g><g transform="translate(466,-150) scale(0.707)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g></g><g transform="translate(1147.3,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2203.1,0)"><path d="M118 315C123 315 129 319 134 326C164 371 205 393 257 393C292 393 319 373 337 332C348 305 354 264 354 209C354 146 346 102 331 76C306 35 272 14 229 14C162 14 109 62 91 114C94 113 96 114 100 114C130 114 155 137 155 167C155 198 130 219 100 219C65 219 50 200 50 163C50 63 131-22 231-22C292-22 344 0 386 44C428 88 449 141 449 202C449 260 432 310 398 353C361 400 315 423 259 423C212 423 171 408 138 378L138 556C165 548 191 544 218 544C264 544 304 555 338 578C369 597 390 616 402 634C408 642 411 648 411 651C411 661 406 666 396 666C341 645 294 634 256 634C211 634 168 643 127 662C122 664 118 665 114 665C105 665 100 656 100 637L100 345C100 324 100 315 118 315Z"></path></g><g transform="translate(2703.1,0)"></g><g transform="translate(3035.1,0)"><path d="M360 130C360 206 308 254 205 274C158 283 128 294 112 305C96 316 88 332 88 351C88 398 123 421 193 421C261 421 298 383 303 306C304 298 309 294 319 294C330 294 336 303 336 321L336 420C336 439 331 448 321 448C310 448 295 430 285 422C260 439 229 448 193 448C104 448 33 408 33 323C33 289 47 260 76 237C111 208 144 202 207 191C272 178 305 149 305 104C305 47 270 18 199 18C130 18 86 64 67 155C64 168 59 175 50 175C39 175 33 165 33 146L33 17C33-2 38-11 48-11C51-11 56-8 64-1C82 15 74 12 92 30C121 3 157-11 199-11C294-11 360 38 360 130Z"></path></g><g transform="translate(3429.1,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(3707.1,0)"></g><g transform="translate(5873.8,0)"><g><path d="M328 325C328 300 341 287 368 287C404 287 427 318 427 354C427 410 368 442 308 442C239 442 176 412 122 353C68 294 41 229 41 159C41 61 106-11 204-11C257-11 304 2 345 27C379 48 404 69 420 90C427 99 430 106 430 109C430 120 425 126 414 126C409 126 404 122 398 114C365 70 324 42 277 30C246 22 223 18 206 18C149 18 121 53 121 122C121 184 150 274 174 317C198 361 249 413 308 413C346 413 372 402 386 381C355 378 328 358 328 325Z"></path></g><g transform="translate(466,-150) scale(0.707)"><g><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g><g transform="translate(521,0)"><path d="M698 274L413 274L413 559C413 575 405 583 389 583C373 583 365 575 365 559L365 274L80 274C64 274 56 266 56 250C56 234 64 226 80 226L365 226L365-59C365-75 373-83 389-83C405-83 413-75 413-59L413 226L698 226C714 226 722 234 722 250C722 263 711 274 698 274Z"></path></g><g transform="translate(1299,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g></g></g><g transform="translate(7939.6,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(8995.4,0)"><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M194 601C194 631 169 657 139 657C109 657 83 631 83 601C83 571 108 544 138 544C169 544 194 570 194 601M143 3L247 0L247 39C214 39 194 41 188 45C182 49 180 60 180 78L180 445L37 433L37 395C70 395 91 392 98 387C105 382 108 368 108 345L108 79C108 60 105 48 98 44C91 40 69 39 33 39L33 0Z" transform="translate(833,0)"></path><path d="M314 413C359 413 382 378 382 307L382 79C382 60 379 48 372 44C365 40 343 38 306 38L306 0L421 3L535 0L535 38C503 38 482 39 472 42C462 45 458 52 458 64L458 251C458 298 457 331 454 350C444 411 399 442 320 442C257 442 210 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L147 3L261 0L261 38C224 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 236 413 314 413Z" transform="translate(1111,0)"></path></g><g transform="translate(10829.1,0)"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z"></path></g><g transform="translate(889,0)"></g><g transform="translate(1056,0)"><g><path d="M328 325C328 300 341 287 368 287C404 287 427 318 427 354C427 410 368 442 308 442C239 442 176 412 122 353C68 294 41 229 41 159C41 61 106-11 204-11C257-11 304 2 345 27C379 48 404 69 420 90C427 99 430 106 430 109C430 120 425 126 414 126C409 126 404 122 398 114C365 70 324 42 277 30C246 22 223 18 206 18C149 18 121 53 121 122C121 184 150 274 174 317C198 361 249 413 308 413C346 413 372 402 386 381C355 378 328 358 328 325Z"></path></g><g transform="translate(466,-150) scale(0.707)"><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g><g transform="translate(1940.4,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(2385.1,0)"></g><g transform="translate(2717.1,0)"><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(500,0)"></path></g><g transform="translate(3717.1,0)"></g><g transform="translate(4049.1,0)"><path d="M360 130C360 206 308 254 205 274C158 283 128 294 112 305C96 316 88 332 88 351C88 398 123 421 193 421C261 421 298 383 303 306C304 298 309 294 319 294C330 294 336 303 336 321L336 420C336 439 331 448 321 448C310 448 295 430 285 422C260 439 229 448 193 448C104 448 33 408 33 323C33 289 47 260 76 237C111 208 144 202 207 191C272 178 305 149 305 104C305 47 270 18 199 18C130 18 86 64 67 155C64 168 59 175 50 175C39 175 33 165 33 146L33 17C33-2 38-11 48-11C51-11 56-8 64-1C82 15 74 12 92 30C121 3 157-11 199-11C294-11 360 38 360 130Z"></path></g><g transform="translate(4443.1,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2056 -750 1 1000"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:6.2"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(500,0)"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(778,0)"></path></g><g transform="translate(1667,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="c_k" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="2.001ex" height="1.357ex" role="img" focusable="false" viewBox="0 -442 884.4 599.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M328 325C328 300 341 287 368 287C404 287 427 318 427 354C427 410 368 442 308 442C239 442 176 412 122 353C68 294 41 229 41 159C41 61 106-11 204-11C257-11 304 2 345 27C379 48 404 69 420 90C427 99 430 106 430 109C430 120 425 126 414 126C409 126 404 122 398 114C365 70 324 42 277 30C246 22 223 18 206 18C149 18 121 53 121 122C121 184 150 274 174 317C198 361 249 413 308 413C346 413 372 402 386 381C355 378 328 358 328 325Z"></path></g><g transform="translate(466,-150) scale(0.707)"><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g></g></svg></span>
+is the wait before the
+<span class="math inline"><svg aria-label="k" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="1.179ex" height="1.595ex" role="img" focusable="false" viewBox="0 -694 521 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M409 353C409 327 423 314 450 314C485 314 508 345 508 379C508 418 476 445 437 445C392 445 344 415 291 356C250 311 217 282 190 269L291 679C289 688 287 694 274 694C242 694 166 685 154 684C139 682 132 675 132 660C132 650 141 645 159 645C178 645 204 646 204 632L59 43C56 32 55 25 55 21C55 0 66-11 87-11C104-11 117-3 124 12C129 21 147 92 179 226C231 221 286 196 286 146C286 131 279 101 279 91C279 34 316-11 373-11C431-11 470 41 490 145C490 154 485 159 475 159C466 159 460 152 457 138C435 59 408 19 375 19C357 19 348 33 348 61C348 77 360 131 360 147C360 204 314 239 221 253C244 269 270 292 298 322C326 352 346 371 359 382C386 404 412 415 435 415C445 415 453 413 459 409C432 404 409 379 409 353Z"></path></g></g></g></svg></span>-th
+connection retry, 5 s is <code>INITIAL_CONNECTION_RETRY_DELAY</code>,
+and 60 s is <code>MAX_CONNECTION_RETRY_DELAY</code>. A content-filter
+error takes a different first step: the handler records a
+<code>ContentFilterGuidance</code> message into history, then retries
+with backoff.</p>
+<h2 id="providers-and-the-model-catalog">Providers and the model
+catalog</h2>
+<h3 id="providers">Providers</h3>
+<p>A provider is a <code>ModelProviderInfo</code> value from
+<code>codex-rs/model-provider-info/src/lib.rs</code>: a name, a base
+URL, a wire API, auth settings, extra headers, retry and timeout
+overrides, and flags such as <code>requires_openai_auth</code> and
+<code>supports_websockets</code>. <code>WireApi</code> has one variant,
+<code>Responses</code>, documented as the API “exposed by OpenAI at
+<code>/v1/responses</code>”. A config that still says
+<code>wire_api = "chat"</code> fails with an error that tells you to set
+<code>wire_api = "responses"</code>.</p>
+<p><code>built_in_model_providers</code> registers six providers. They
+differ mainly in how they authenticate.</p>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Auth</th>
+<th>WebSocket</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>openai</code></td>
+<td>ChatGPT sign-in or API key</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>amazon-bedrock</code></td>
+<td>AWS credentials (<code>aws</code> block)</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>amazon-bedrock-runtime</code></td>
+<td>AWS credentials</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>gcp</code></td>
+<td>Command auth supplied at config load</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>ollama</code></td>
+<td>None; <code>localhost:11434</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>lmstudio</code></td>
+<td>None; <code>localhost:1234</code></td>
+<td>No</td>
+</tr>
+</tbody>
+</table>
+<p>The OpenAI provider sets <code>requires_openai_auth</code>, reads
+<code>OPENAI_ORGANIZATION</code> and <code>OPENAI_PROJECT</code> into
+headers, and picks its base URL from the auth mode:
+<code>https://chatgpt.com/backend-api/codex</code> for ChatGPT-style
+sign-in and <code>https://api.openai.com/v1</code> otherwise. The local
+providers honor <code>CODEX_OSS_PORT</code> and
+<code>CODEX_OSS_BASE_URL</code>. A custom provider names an environment
+variable for its key:</p>
+<div class="sourceCode" id="cb4"><pre
+class="sourceCode toml"><code class="sourceCode toml"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[model_providers.local]</span></span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a><span class="dt">name</span> <span class="op">=</span> <span class="st">&quot;local&quot;</span></span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a><span class="dt">base_url</span> <span class="op">=</span> <span class="st">&quot;http://localhost:8080/v1&quot;</span></span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a><span class="dt">env_key</span> <span class="op">=</span> <span class="st">&quot;LOCAL_API_KEY&quot;</span></span>
+<span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a><span class="dt">wire_api</span> <span class="op">=</span> <span class="st">&quot;responses&quot;</span></span>
+<span id="cb4-6"><a href="#cb4-6" aria-hidden="true" tabindex="-1"></a><span class="dt">stream_idle_timeout_ms</span> <span class="op">=</span> <span class="dv">300000</span></span>
+<span id="cb4-7"><a href="#cb4-7" aria-hidden="true" tabindex="-1"></a><span class="dt">stream_max_retries</span> <span class="op">=</span> <span class="dv">5</span></span>
+<span id="cb4-8"><a href="#cb4-8" aria-hidden="true" tabindex="-1"></a><span class="dt">request_max_retries</span> <span class="op">=</span> <span class="dv">4</span></span></code></pre></div>
+<p>The defaults in that block are the code’s own: 300,000 ms idle
+timeout, 5 stream retries, and 4 request retries, with both retry counts
+capped at 100. Provider capabilities live in
+<code>ProviderCapabilities</code> in
+<code>codex-rs/model-provider/src/capabilities.rs</code>; the one that
+matters most later is <code>remote_compaction</code>, which defaults to
+<code>V2</code> only for OpenAI and Azure Responses providers (Chapter
+8). <a href="ch25-config-auth.html">Chapter 25</a> covers how provider
+tables merge across config layers.</p>
+<h3 id="the-model-catalog">The model catalog</h3>
+<p><code>codex-rs/models-manager/models.json</code> is the bundled
+catalog. At this commit it lists 14 models. Each entry is a
+<code>ModelInfo</code> with the window sizes, reasoning levels, tool
+flags, and model-owned messages that the request builder reads. The
+table shows representative entries.</p>
+<table>
+<thead>
+<tr>
+<th>Slug</th>
+<th><code>context_window</code></th>
+<th><code>max_context_window</code></th>
+<th>Default effort</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>gpt-6.2-sol</code></td>
+<td>500,000</td>
+<td>872,000</td>
+<td><code>low</code></td>
+</tr>
+<tr>
+<td><code>gpt-6-sol</code></td>
+<td>272,000</td>
+<td>872,000</td>
+<td><code>medium</code></td>
+</tr>
+<tr>
+<td><code>gpt-5.6-terra</code></td>
+<td>272,000</td>
+<td>872,000</td>
+<td><code>medium</code></td>
+</tr>
+<tr>
+<td><code>gpt-5.5</code></td>
+<td>272,000</td>
+<td>272,000</td>
+<td><code>medium</code></td>
+</tr>
+</tbody>
+</table>
+<p>Most entries offer efforts from <code>low</code> to
+<code>ultra</code>; <code>gpt-5.5</code> stops at <code>xhigh</code> and
+the <code>luna</code> models at <code>max</code>. Every entry except
+<code>gpt-5.5</code> sets <code>use_responses_lite</code>. The window
+fields feed <a href="ch08-compaction.html">Chapter 8</a>’s budget.</p>
+<p>The default model is chosen at runtime.
+<code>build_available_models</code> sorts presets by
+<code>priority</code>, drops entries with <code>supported_in_api</code>
+false unless the user signed in with ChatGPT, and marks the first
+picker-visible preset as the default. With the bundled catalog that is
+<code>gpt-6.2-sol</code>; the book derived this from the file, and a
+fetched catalog, cached for 300 seconds, can change it.</p>
+<p>Base instructions also come from the catalog. Each entry carries
+<code>model_messages.instructions_template</code>, which the code
+comment calls “literal text”. The 20,903-byte <code>prompt.md</code>,
+compiled in as <code>BASE_INSTRUCTIONS</code>, is the fallback that
+<code>model_info_from_slug</code> uses for unknown models; it opens “You
+are a coding agent running in the Codex CLI”. A configured
+<code>base_instructions</code> or <code>model_instructions_file</code>
+overrides both.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong>
+<code>incremental_tools</code>: STABLE, on by default.
+<code>reasoning_effort_override</code>: STABLE, on.
+<code>concurrent_reasoning_summaries</code>: STABLE, on.
+<code>enable_request_compression</code>: STABLE, on.
+<code>unbounded_connection_retries</code>: STABLE, on.
+<code>output_token_replay</code>: UNDER DEVELOPMENT, off.
+<code>responses_websockets</code> and
+<code>responses_websockets_v2</code>: REMOVED; the provider flag
+<code>supports_websockets</code> now decides. Chat Completions
+(<code>wire_api = "chat"</code>): REMOVED. Read in code, not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>“Reconnecting… 1/5” after a long silence</td>
+<td>No event within the idle timeout</td>
+<td><code>stream_idle_timeout_ms</code>; “idle timeout waiting for
+SSE”</td>
+</tr>
+<tr>
+<td>Warning “Falling back from WebSockets to HTTPS transport.”</td>
+<td>Retries exhausted or message too large (a 426 switches
+silently)</td>
+<td>Counter <code>codex.transport.fallback_to_http</code> and its
+<code>reason</code></td>
+</tr>
+<tr>
+<td>Turn ends with a context-window error</td>
+<td><code>ContextWindowExceeded</code> is never retried</td>
+<td><a href="ch08-compaction.html">Chapter 8</a> trigger;
+<code>model_auto_compact_token_limit</code></td>
+</tr>
+<tr>
+<td>Config error mentioning <code>wire_api = "chat"</code></td>
+<td>Chat Completions support removed</td>
+<td>Set <code>wire_api = "responses"</code></td>
+</tr>
+<tr>
+<td><code>model_verbosity</code> has no effect</td>
+<td>Model lacks <code>support_verbosity</code></td>
+<td>Warning “model_verbosity is set but ignored”</td>
+</tr>
+<tr>
+<td>Low cached-token share</td>
+<td>Cache key changed or prefix edited</td>
+<td><code>prompt_cache_key</code> in two requests; prefix test</td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Source</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Session and turn clients</td>
+<td><code>codex:codex-rs/core/src/client.rs</code></td>
+<td><code>ModelClientSession</code></td>
+</tr>
+<tr>
+<td>Request builder</td>
+<td><code>codex:codex-rs/core/src/client.rs</code></td>
+<td><code>build_responses_request</code></td>
+</tr>
+<tr>
+<td>WebSocket continuation</td>
+<td><code>codex:codex-rs/core/src/client.rs</code></td>
+<td><code>get_incremental_items</code></td>
+</tr>
+<tr>
+<td>Wire request struct</td>
+<td><code>codex:codex-rs/codex-api/src/common.rs</code></td>
+<td><code>ResponsesApiRequest</code></td>
+</tr>
+<tr>
+<td>Event mapping</td>
+<td><code>codex:codex-rs/codex-api/src/sse/responses.rs</code></td>
+<td><code>process_responses_event</code></td>
+</tr>
+<tr>
+<td>Retry policy table</td>
+<td><code>codex:codex-rs/protocol/src/error.rs</code></td>
+<td><code>fn retry_policy</code></td>
+</tr>
+<tr>
+<td>Stream retry handler</td>
+<td><code>codex:codex-rs/core/src/responses_retry.rs</code></td>
+<td><code>handle_response_stream_error</code></td>
+</tr>
+<tr>
+<td>Built-in providers</td>
+<td><code>codex:codex-rs/model-provider-info/src/lib.rs</code></td>
+<td><code>built_in_model_providers</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Why does the request have no <code>instructions</code>
+field?</strong><br />
+<code>build_responses_request</code> splices the base instructions into
+<code>input</code> as a leading <code>developer</code> message.</p>
+<p><strong>What makes a WebSocket request incremental?</strong><br />
+The previous input plus the server’s output items must be an exact
+prefix of the new input, with all other fields unchanged.</p>
+<p><strong>Which errors fall back from WebSocket to HTTP?</strong><br />
+A 426 handshake, <code>WebsocketMessageTooLarge</code>, or a stream that
+exhausted its retries; the switch lasts for the session.</p>
+<p><strong>How long does the third stream retry wait without server
+advice?</strong><br />
+About 800 ms, from equation (6.1) with
+<span class="math inline"><svg aria-label="n = 3" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="5.506ex" height="1.557ex" role="img" focusable="false" viewBox="0 -666 2433.6 688"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M537 137C514 58 481 18 440 18C427 18 420 28 420 47C420 61 426 84 438 115C478 224 498 296 498 333C498 403 451 442 381 442C322 442 271 416 230 363C222 407 187 442 136 442C80 442 58 390 44 345C34 313 29 294 29 287C29 278 34 273 45 273C50 273 53 274 56 276C61 285 64 292 65 299C83 375 106 413 133 413C151 413 160 399 160 371C160 358 155 331 144 290L87 63C84 50 78 24 78 19C78-1 89-11 111-11C130-11 144-1 151 19C153 24 159 49 170 92L191 181L221 295C232 318 249 341 270 365C299 397 335 413 378 413C411 413 427 391 427 348C427 310 406 234 363 120C356 102 353 87 353 74C353 25 390-11 438-11C482-11 517 14 542 64C561 104 571 131 571 144C571 153 566 158 555 158C552 158 537 149 537 137Z"></path></g><g transform="translate(877.8,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(1933.6,0)"><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z"></path></g></g></g></svg></span>,
+times a jitter factor between 0.9 and 1.1.</p>
+<p><strong>Where do base instructions come from for a catalog
+model?</strong><br />
+From its <code>model_messages.instructions_template</code>;
+<code>prompt.md</code> is the fallback for unknown slugs.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch05-turn-loop.html">&larr; 5. The Turn Loop</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch07-context-window.html">7. Building the Context Window &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

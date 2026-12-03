@@ -1,0 +1,802 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>19. The Extension API | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch18-skills-plugins-hooks.html">&larr; 18. Skills, Plugins, and Hooks</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch20-multi-agent.html">20. Many Agents, One Tree &rarr;</a></nav>
+<main>
+<h1 id="the-extension-api">19. The Extension API</h1>
+<div class="bigidea">
+<p>Codex adds features without editing its turn loop. A feature is a set
+of small contributor objects, each typed by the hook it serves. The app
+server installs them into one <code>ExtensionRegistry</code> per thread,
+Core walks those lists at fixed points of every turn, and each extension
+keeps its private state in typed stores that the host owns.</p>
+</div>
+<p>Goals, memories, web search, image generation, the durable message
+queue, and two generations of the Guardian reviewer share one shape.
+None is a branch inside <code>codex-core</code>. Each is a crate under
+<code>codex-rs/ext/</code> that implements a few traits from
+<code>codex-extension-api</code> and registers those implementations
+with a builder. Core knows the traits, not the features.</p>
+<p>This chapter explains that seam: the contributor traits, the registry
+and its ordering rules, the typed state stores, and the order in which
+Core calls each hook. It then walks through the crate’s toy example,
+reports what the code and commit history say about why features left
+Core, and tours every crate in <code>codex-rs/ext/</code>.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch19-extension-registry.png"
+alt="The app server’s thread_extensions function installs each ext crate into an ExtensionRegistryBuilder and builds one immutable ExtensionRegistry per thread; Core then reads the registry’s contributor lists at seven hook points inside the Session, from thread start through turn start, step preparation, model response, turn items, and tool calls to turn end and idle, while ExtensionData stores hold each extension’s typed state." />
+<figcaption aria-hidden="true">The app server’s thread_extensions
+function installs each ext crate into an ExtensionRegistryBuilder and
+builds one immutable ExtensionRegistry per thread; Core then reads the
+registry’s contributor lists at seven hook points inside the Session,
+from thread start through turn start, step preparation, model response,
+turn items, and tool calls to turn end and idle, while ExtensionData
+stores hold each extension’s typed state.</figcaption>
+</figure>
+<p>Read the figure from the left. Each <code>ext/*</code> crate exposes
+an <code>install</code> function. The app server’s
+<code>thread_extensions</code> calls them in a fixed order on an
+<code>ExtensionRegistryBuilder</code> and then calls
+<code>build()</code>, which freezes the lists into an
+<code>ExtensionRegistry</code>. The seven boxes on the right are the
+places where Core iterates a contributor list, numbered in the order a
+thread meets them. Tool calls are colored as a security point because
+the approval-review contributor sits there. The
+<code>ExtensionData</code> box is the state side: Core passes the
+session, thread, turn, or step store that each callback needs, so an
+extension never needs a global variable.</p>
+<h2 id="contributors-one-trait-per-hook">Contributors: one trait per
+hook</h2>
+<h3 id="the-contributor-families">The contributor families</h3>
+<p>A contributor is a trait object that serves one kind of hook. An
+extension that needs three hooks implements three traits on one struct
+and registers it three times; the goal extension registers one
+<code>GoalExtension</code> value as six contributors. This is the
+Observer pattern with typed subjects: each hook has its own trait, so a
+contributor cannot receive a callback it did not ask for.</p>
+<p>The table lists the families that
+<code>ExtensionRegistryBuilder</code> accepts, grouped by what they can
+add.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Trait</th>
+<th>Core calls it</th>
+<th>It can add or change</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ThreadLifecycleContributor&lt;C&gt;</code></td>
+<td>thread start, ready, resume, idle, stop</td>
+<td>seed state; submit follow-up input when idle</td>
+</tr>
+<tr>
+<td><code>TurnLifecycleContributor</code></td>
+<td>turn start, step refresh, item done, turn stop</td>
+<td>catalog refresh; observe items</td>
+</tr>
+<tr>
+<td><code>TurnInputContributor</code></td>
+<td>when a turn’s input is submitted</td>
+<td>extra contextual fragments</td>
+</tr>
+<tr>
+<td><code>ContextContributor</code></td>
+<td>prompt assembly</td>
+<td><code>PromptFragment</code>s, World State sections</td>
+</tr>
+<tr>
+<td><code>ToolContributor</code></td>
+<td>each sampling step</td>
+<td>native tools (<code>ToolExecutor</code>)</td>
+</tr>
+<tr>
+<td><code>McpServerContributor&lt;C&gt;</code></td>
+<td>MCP runtime build</td>
+<td><code>McpServerContribution</code>s</td>
+</tr>
+<tr>
+<td><code>ModelRequestContributor</code></td>
+<td>each model request</td>
+<td>budget veto; wrap the response stream</td>
+</tr>
+<tr>
+<td><code>TurnItemContributor</code></td>
+<td>each parsed item</td>
+<td>mutate the <code>TurnItem</code></td>
+</tr>
+<tr>
+<td><code>ToolLifecycleContributor</code></td>
+<td>around each tool call</td>
+<td>observe only; MCP request <code>_meta</code></td>
+</tr>
+<tr>
+<td><code>ApprovalReviewContributor</code></td>
+<td>each approval request</td>
+<td>the whole decision</td>
+</tr>
+<tr>
+<td><code>ConfigContributor&lt;C&gt;</code>,
+<code>TokenUsageContributor</code></td>
+<td>config change, token report</td>
+<td>state updates</td>
+</tr>
+<tr>
+<td><code>SkillInvocationContributor</code>,
+<code>MessageLifecycleContributor</code></td>
+<td>skill use, agent message</td>
+<td>observation</td>
+</tr>
+</tbody>
+</table>
+<p>Two more entries are not contributor lists.
+<code>turn_start_admission</code> installs at most one
+<code>TurnStartAdmission</code> gate, and <code>with_event_sink</code>
+supplies the host’s <code>ExtensionEventSink</code>. Generic
+contributors take <code>C</code>, the host’s config type; the app server
+uses Core’s <code>Config</code>.</p>
+<h3 id="default-methods-do-nothing">Default methods do nothing</h3>
+<p>Most trait methods have a default body that does nothing, so an
+extension overrides only the methods it uses. A few have no default and
+must be written, such as <code>contribute</code> on
+<code>McpServerContributor</code>, <code>TurnInputContributor</code>,
+and <code>TurnItemContributor</code>, and <code>request</code> on
+<code>ModelRequestContributor</code>. Asynchronous methods return
+<code>ExtensionFuture</code>, which
+<code>codex-rs/ext/extension-api/src/contributors.rs</code> defines as a
+pinned, boxed, <code>Send</code> future, so callers can hold
+contributors as <code>Arc&lt;dyn Trait&gt;</code>. The
+<code>ToolContributor</code> trait in the same file shows the
+pattern:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">trait</span> ToolContributor<span class="op">:</span> <span class="bu">Send</span> <span class="op">+</span> <span class="bu">Sync</span> <span class="op">{</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">// ...</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Prepares step state once, before tools are built and without rendering.</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> prepare_for_step<span class="op">&lt;</span><span class="ot">&#39;a</span><span class="op">&gt;</span>(<span class="op">&amp;</span><span class="ot">&#39;a</span> <span class="kw">self</span><span class="op">,</span> _input<span class="op">:</span> StepPreparationInput<span class="op">&lt;</span><span class="ot">&#39;a</span><span class="op">&gt;</span>) <span class="op">-&gt;</span> ExtensionFuture<span class="op">&lt;</span><span class="ot">&#39;a</span><span class="op">,</span> ()<span class="op">&gt;</span> <span class="op">{</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>        <span class="dt">Box</span><span class="pp">::</span>pin(<span class="kw">async</span> <span class="op">{}</span>)</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Returns native tools bound to the supplied extension state.</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> tools(</span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>        <span class="op">&amp;</span><span class="kw">self</span><span class="op">,</span></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>        _session_store<span class="op">:</span> <span class="op">&amp;</span>ExtensionData<span class="op">,</span></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>        _thread_store<span class="op">:</span> <span class="op">&amp;</span>ExtensionData<span class="op">,</span></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>    ) <span class="op">-&gt;</span> <span class="dt">Vec</span><span class="op">&lt;</span>Arc<span class="op">&lt;</span><span class="kw">dyn</span> ToolExecutor<span class="op">&gt;&gt;</span> <span class="op">{</span></span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>        <span class="dt">Vec</span><span class="pp">::</span>new()</span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Returns native tools bound to one sampling step.</span></span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> tools_for_step(</span>
+<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>        <span class="op">&amp;</span><span class="kw">self</span><span class="op">,</span></span>
+<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>        session_store<span class="op">:</span> <span class="op">&amp;</span>ExtensionData<span class="op">,</span></span>
+<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>        thread_store<span class="op">:</span> <span class="op">&amp;</span>ExtensionData<span class="op">,</span></span>
+<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a>        _step_store<span class="op">:</span> <span class="op">&amp;</span>ExtensionData<span class="op">,</span></span>
+<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a>    ) <span class="op">-&gt;</span> <span class="dt">Vec</span><span class="op">&lt;</span>Arc<span class="op">&lt;</span><span class="kw">dyn</span> ToolExecutor<span class="op">&gt;&gt;</span> <span class="op">{</span></span>
+<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a>        <span class="kw">self</span><span class="op">.</span>tools(session_store<span class="op">,</span> thread_store)</span>
+<span id="cb1-25"><a href="#cb1-25" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb1-26"><a href="#cb1-26" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>A thread-scoped extension implements <code>tools</code>. A
+step-scoped one, such as web search, implements
+<code>tools_for_step</code> and reads per-step values, such as the web
+search mode, from the step store. Core always calls
+<code>tools_for_step</code>, whose default forwards to
+<code>tools</code>.</p>
+<h3 id="prompt-slots">Prompt slots</h3>
+<p>A <code>ContextContributor</code> returns <code>PromptFragment</code>
+values. Each fragment names one of three <code>PromptSlot</code>s:
+<code>DeveloperPolicy</code>, <code>DeveloperCapabilities</code>, or
+<code>ContextWindow</code>. The slot decides where the text lands inside
+the developer message, “regardless of its original role”. The
+contributor has three methods with different lifetimes:
+<code>contribute_thread_context</code> for stable thread inputs,
+<code>contribute_turn_context</code> for turn-local state, and
+<code>contribute_world_state</code> for per-step World State sections
+(see <a href="ch07-context-window.html">Chapter 7</a>). Core’s
+<code>build_turn_context_contribution_items</code> renders every
+turn-context fragment into one developer message.</p>
+<h2 id="the-registry">The registry</h2>
+<h3 id="builder-then-freeze">Builder, then freeze</h3>
+<p><code>ExtensionRegistryBuilder&lt;C&gt;</code> is a mutable builder
+with one registration method per contributor list, 14 in all.
+<code>build()</code> returns an immutable
+<code>ExtensionRegistry&lt;C&gt;</code> that exposes each list as a
+slice. <code>to_builder()</code> copies a finished registry back into a
+builder. This is the Builder pattern used for one purpose: after
+<code>build()</code>, nothing can register or remove a contributor, so
+every turn in the thread sees the same set.</p>
+<p>Order is the only policy the registry itself enforces. Lists keep
+registration order, and a test in
+<code>codex-rs/ext/extension-api/tests/registry.rs</code>,
+<code>contributors_preserve_registration_order</code>, pins that
+behavior. Several rules build on it:</p>
+<ul>
+<li><code>decide_approval</code> asks approval-review contributors in
+order and returns the first <code>Some</code>.</li>
+<li>MCP server contributors run in order, and a later contribution for
+the same server name replaces an earlier one.</li>
+<li>Turn-lifecycle contributors run concurrently inside one catalog
+refresh and “must not depend on each other’s publication order.”</li>
+</ul>
+<p>The approval rule and the admission gate are short enough to read
+whole. From <code>codex-rs/ext/extension-api/src/registry.rs</code>:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">fn</span> admit_turn_start(<span class="op">&amp;</span><span class="kw">self</span>) <span class="op">-&gt;</span> <span class="dt">Option</span><span class="op">&lt;</span><span class="dt">Box</span><span class="op">&lt;</span><span class="kw">dyn</span> <span class="bu">Send</span><span class="op">&gt;&gt;</span> <span class="op">{</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">match</span> <span class="op">&amp;</span><span class="kw">self</span><span class="op">.</span>turn_start_admission <span class="op">{</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>        <span class="cn">Some</span>(admission) <span class="op">=&gt;</span> admission<span class="op">.</span>admit_turn_start()<span class="op">,</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>        <span class="cn">None</span> <span class="op">=&gt;</span> <span class="cn">Some</span>(<span class="dt">Box</span><span class="pp">::</span>new(()))<span class="op">,</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">async</span> <span class="kw">fn</span> decide_approval(</span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>    <span class="op">&amp;</span><span class="kw">self</span><span class="op">,</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>    input<span class="op">:</span> <span class="op">&amp;</span><span class="kw">crate</span><span class="pp">::</span>ApprovalDecisionInput<span class="op">&lt;</span><span class="ot">&#39;_</span><span class="op">&gt;,</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>) <span class="op">-&gt;</span> <span class="dt">Option</span><span class="op">&lt;</span><span class="kw">crate</span><span class="pp">::</span>ApprovalDecision<span class="op">&gt;</span> <span class="op">{</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> contributor <span class="kw">in</span> <span class="op">&amp;</span><span class="kw">self</span><span class="op">.</span>approval_review_contributors <span class="op">{</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="kw">let</span> <span class="cn">Some</span>(decision) <span class="op">=</span> contributor<span class="op">.</span>decide(input)<span class="op">.</span><span class="kw">await</span> <span class="op">{</span></span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a>            <span class="cf">return</span> <span class="cn">Some</span>(decision)<span class="op">;</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a>    <span class="cn">None</span></span>
+<span id="cb2-18"><a href="#cb2-18" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>A host without a gate gets an empty permit, so every turn may start.
+A host with a gate can return <code>None</code>, and the doc comment
+says the start is then rejected “before Core consumes pending input.”
+The gate’s module comment names its purpose: it lets turn submissions
+“participate in a host’s shutdown drain.”</p>
+<h3 id="the-install-order-in-the-app-server">The install order in the
+app server</h3>
+<p><code>thread_extensions</code> in
+<code>codex-rs/app-server/src/extensions.rs</code> builds the registry
+for each thread in this order: the app server’s thread-state manager (a
+thread-lifecycle contributor), multi-environment copy-file, the
+admission gate, queue, history notes, the agent message board, goal, git
+attribution, Guardian v3, Guardian v2, memories, MCP, MCP plugins, web
+search, image generation, skills, and last the app server’s own
+sample-responses model-request contributor. Five entries are
+conditional. Copy-file installs only when
+<code>multi_env_copy_file</code> is on. The admission gate installs only
+when the host passes one. The queue installs only when the app server
+has a queue service. Goals need a state database. Guardian v3 installs
+with <code>install_shadow</code> when <code>guardianv3</code> is
+off.</p>
+<p>Installation is not activation. Most extensions install every time
+and decide at run time whether to contribute anything; the memories
+extension returns no fragments unless <code>Feature::MemoryTool</code>
+is on and <code>memories.use_memories</code> is true. Core also keeps a
+final say over tools. Its spec plan drops <code>web.run</code> unless
+the provider supports web search, the web search mode is not
+<code>Disabled</code>, and either <code>standalone_web_search</code> is
+on or the model’s catalog entry sets <code>use_responses_lite</code>. It
+drops <code>image_gen.imagegen</code> unless
+<code>image_generation</code> is on, the account is not on the Free
+plan, the provider supports image generation, the model accepts image
+input, and the provider uses OpenAI authorization.</p>
+<h2 id="state-without-globals-extensiondata">State without globals:
+<code>ExtensionData</code></h2>
+<p><code>ExtensionData</code> in
+<code>codex-rs/ext/extension-api/src/state.rs</code> is a map from
+<code>TypeId</code> to <code>Arc&lt;dyn Any + Send + Sync&gt;</code>,
+guarded by a mutex. Core creates one per scope: session, thread, turn,
+and a step store each time it prepares a sampling step. An extension
+defines a private type and reads it back with
+<code>get::&lt;T&gt;()</code> or creates it lazily with
+<code>get_or_init</code>. Because the key is the type, two extensions
+cannot collide unless they share a type. This is the type-map pattern:
+private state per feature, with no string keys.</p>
+<p><code>get_or_init</code> runs its initializer while the map is
+locked, so the doc comment asks that it stay cheap. A host can seed a
+scope before it exists with <code>ExtensionDataInit</code>. The policy
+objects <code>SessionIsolation</code> and <code>ToolPolicy</code> arrive
+this way. <code>SessionIsolation::Isolated</code> starts a session
+without inherited extensions, implicit Apps, or executor-discovered MCP
+servers. A <code>ToolPolicy</code> with
+<code>allowed_tools: Some(vec![])</code> permits no tools at all, while
+<code>None</code> keeps normal selection.</p>
+<h2 id="a-minimal-extension">A minimal extension</h2>
+<p>The crate ships one example. Its extension, in
+<code>codex-rs/ext/extension-api/examples/enabled_extensions/shared_state_extension.rs</code>,
+registers two context contributors. The first one, trimmed:</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">fn</span> install(registry<span class="op">:</span> <span class="op">&amp;</span><span class="kw">mut</span> ExtensionRegistryBuilder<span class="op">&lt;</span>()<span class="op">&gt;</span>) <span class="op">{</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    registry<span class="op">.</span>prompt_contributor(<span class="pp">Arc::</span>new(StyleContributor))<span class="op">;</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    registry<span class="op">.</span>prompt_contributor(<span class="pp">Arc::</span>new(UsageContributor))<span class="op">;</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a><span class="kw">impl</span> ContextContributor <span class="cf">for</span> StyleContributor <span class="op">{</span></span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> contribute_thread_context<span class="op">&lt;</span><span class="ot">&#39;a</span><span class="op">&gt;</span>(</span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>        <span class="op">&amp;</span><span class="ot">&#39;a</span> <span class="kw">self</span><span class="op">,</span></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>        session_store<span class="op">:</span> <span class="op">&amp;</span><span class="ot">&#39;a</span> ExtensionData<span class="op">,</span></span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>        thread_store<span class="op">:</span> <span class="op">&amp;</span><span class="ot">&#39;a</span> ExtensionData<span class="op">,</span></span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>    ) <span class="op">-&gt;</span> <span class="pp">std::pin::</span>Pin<span class="op">&lt;</span><span class="dt">Box</span><span class="op">&lt;</span><span class="kw">dyn</span> <span class="pp">std::future::</span><span class="bu">Future</span><span class="op">&lt;</span>Output <span class="op">=</span> <span class="dt">Vec</span><span class="op">&lt;</span>PromptFragment<span class="op">&gt;&gt;</span> <span class="op">+</span> <span class="bu">Send</span> <span class="op">+</span> <span class="ot">&#39;a</span><span class="op">&gt;&gt;</span> <span class="op">{</span></span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>        <span class="dt">Box</span><span class="pp">::</span>pin(<span class="kw">async</span> <span class="kw">move</span> <span class="op">{</span></span>
+<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>            contribution_counts(session_store)<span class="op">.</span>record_style()<span class="op">;</span></span>
+<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a>            contribution_counts(thread_store)<span class="op">.</span>record_style()<span class="op">;</span></span>
+<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a>            <span class="pp">vec!</span>[<span class="pp">PromptFragment::</span>developer_policy(</span>
+<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a>                <span class="st">&quot;Prefer short answers unless the user asks for detail.&quot;</span><span class="op">,</span></span>
+<span id="cb3-18"><a href="#cb3-18" aria-hidden="true" tabindex="-1"></a>                ContentItemKind(<span class="st">&quot;example.style_instructions&quot;</span><span class="op">.</span>to_string())<span class="op">,</span></span>
+<span id="cb3-19"><a href="#cb3-19" aria-hidden="true" tabindex="-1"></a>            )]</span>
+<span id="cb3-20"><a href="#cb3-20" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span>)</span>
+<span id="cb3-21"><a href="#cb3-21" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb3-22"><a href="#cb3-22" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p><code>contribution_counts</code> calls
+<code>store.get_or_init::&lt;ContributionCounts&gt;(Default::default)</code>,
+a struct of two atomic counters. The host in <code>main</code> builds a
+registry with config type <code>()</code>, creates one session store and
+two thread stores, and asks for thread context three times: twice for
+<code>thread-1</code>, once for <code>thread-2</code>. Reading the code
+(not running it), the program prints 2 fragments for the first call, 3
+style and 3 usage contributions in the session store, 2 of each in
+<code>thread-1</code>, and 1 of each in <code>thread-2</code>. The
+example’s own comment states the lesson: “The host decides which stores
+are shared.” The extension writes to whichever stores it receives.</p>
+<h2 id="one-threads-lifecycle">One thread’s lifecycle</h2>
+<p>Core calls the hooks in a fixed order. Each step names the Core
+function that walks the list.</p>
+<ol type="1">
+<li><strong>Thread start.</strong> During <code>Session</code> startup,
+Core creates the session store and calls <code>on_thread_start</code> on
+every thread-lifecycle contributor with the config, session source,
+environments, and both stores. Most extensions copy their config slice
+into the thread store here.</li>
+<li><strong>Thread ready or resume.</strong> <code>CodexThread</code>
+calls <code>on_thread_ready</code> after the thread is registered, and
+<code>on_thread_resume</code> after a runtime is rebuilt from persisted
+history.</li>
+<li><strong>Turn start.</strong> Core acquires the admission permit.
+<code>emit_turn_start_lifecycle</code> then calls
+<code>on_turn_start</code> on contributors whose
+<code>turn_start_phase</code> matches the current phase,
+<code>BeforeTaskRegistration</code> or <code>RegularTaskStart</code>.
+When the turn records the user’s input, each
+<code>TurnInputContributor</code> may add contextual fragments.</li>
+<li><strong>Each sampling step.</strong> Tool contributors run
+<code>prepare_for_step</code>, turn-lifecycle contributors may refresh
+catalogs (<code>refresh_catalog_for_step</code> returns
+<code>true</code> when the MCP runtime needs a rebuild),
+<code>extension_tool_executors</code> collects
+<code>tools_for_step</code> from every tool contributor, and context
+contributors supply fragments and World State.</li>
+<li><strong>Model response and items.</strong> A model-request
+contributor can fail a generation request when a budget is exhausted,
+and can wrap the response stream in an interceptor.
+<code>apply_turn_item_contributors</code> passes each parsed item to
+every <code>TurnItemContributor</code> in order; an error is logged as
+“turn item contributor failed” and the item continues.</li>
+<li><strong>Tool calls.</strong> Tool-lifecycle observers see dispatch,
+start, MCP results, and finish. Approvals go through the registry’s
+<code>decide_approval</code>.</li>
+<li><strong>Turn end and idle.</strong> <code>on_turn_stop</code>
+completes before Core emits the turn-complete event. When no turn is
+active, <code>emit_thread_idle_lifecycle_if_idle</code> calls
+<code>on_thread_idle</code>, unless mail that must start a turn is
+already waiting. On teardown, <code>on_thread_stop</code> runs before
+the host closes persistent history, and contributors must join their
+background work first.</li>
+</ol>
+<h3 id="observe-versus-change">Observe versus change</h3>
+<p>The API separates hooks that watch from hooks that change.
+<code>ToolLifecycleContributor</code> only observes. Its doc comment
+sends any “policy that changes tool payloads” to hooks (see <a
+href="ch18-skills-plugins-hooks.html">Chapter 18</a>), and
+<code>on_tool_start</code> fires only after pre-tool hooks have
+finalized the call, so a blocked call never reaches it. A
+<code>TurnItemContributor</code>, by contrast, receives
+<code>&amp;mut TurnItem</code> and may rewrite the item before Core
+emits it. An <code>ApprovalReviewContributor</code> owns the whole
+decision: it returns <code>ApprovalDecision::Allow</code>,
+<code>Reviewed(ReviewDecision)</code>, or <code>AskUser</code>, or
+<code>None</code> to pass. Core’s own wrapper in
+<code>codex-rs/core/src/guardian/decision.rs</code> states the safe
+default: “<code>None</code> requests the existing user flow. No
+contributor is never an implicit allow.” <a
+href="ch16-network-guardian.html">Chapter 16</a> follows that path into
+the Guardian.</p>
+<h3 id="idle-follow-up">Idle follow-up</h3>
+<p><code>on_thread_idle</code> is how an extension continues work that
+no user asked for this second. The goal extension uses it: when the
+thread goes idle, it stops the active goal after interrupted empty
+turns, and then calls <code>continue_if_idle</code>, which can submit
+the next step of an active goal. The doc comment keeps the host in
+charge: the host “remains responsible for deciding whether that input
+starts a turn, is queued, or is ignored.”</p>
+<h2 id="why-features-moved-out-of-core">Why features moved out of
+Core</h2>
+<p>The code and the commit history give the reasons directly. The commit
+that added the crate (<code>d2c3ebac1f8</code>, “extension: add initial
+typed extension API”) states the problem: “<code>codex-core</code> still
+owns a growing amount of product-specific behavior.” It describes the
+fix as “a small, typed first-party extension seam” where “features can
+install the contribution families they actually own, while the host
+keeps lifecycle and state ownership instead of pushing a broad service
+locator into the API.” A companion commit moved git attribution out of
+Core with a one-line argument: “Git commit attribution is prompt policy,
+not session orchestration.” A later commit routed the hosted Apps MCP
+server through an extension because a split runtime may have “no
+filesystem or executor” yet still needs to activate remote plugin
+components. The crate’s <code>notes.md</code> records the plan as a
+table that maps each feature to the contributor kinds it needs, such as
+“Tool + Runtime” for goals and “Context” for git attribution.</p>
+<p>What follows is inference from the code, not a stated goal. The host,
+not Core, now chooses features per thread, so an isolated internal
+session can run with a separate registry
+(<code>IsolatedSessionExtensions</code>) and no inherited features.
+Features also gain a narrow, testable surface; the goal, skills, and
+history-notes crates have tests that call their contributors through a
+registry directly. The cost is that order carries meaning. “First
+<code>Some</code> wins” and “later <code>Set</code> replaces” are
+implicit in the install order, so moving one <code>install</code> call
+can change behavior without a compile error.</p>
+<h2 id="the-extensions-in-ext">The extensions in <code>ext/</code></h2>
+<p>The table summarizes each crate at commit <code>081295be9d</code>:
+the contributor families it registers, what it gives the model or host,
+and where it is gated or covered.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Crate</th>
+<th>Registers</th>
+<th>Gives</th>
+<th>Gate or chapter</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>goal</code></td>
+<td>Thread, Config, Turn, TokenUsage, ToolLifecycle, Tool</td>
+<td><code>get_goal</code>, <code>create_goal</code>,
+<code>update_goal</code>; idle continuation</td>
+<td><code>goals</code> Stable, on; needs state DB</td>
+</tr>
+<tr>
+<td><code>memories</code></td>
+<td>Thread, Config, Context, Tool</td>
+<td><code>memories</code> namespace: <code>add_ad_hoc_note</code>,
+<code>list</code>, <code>read</code>, <code>search</code></td>
+<td><code>memories</code> Stable, off, plus
+<code>use_memories</code></td>
+</tr>
+<tr>
+<td><code>web-search</code></td>
+<td>Thread, Config, Tool</td>
+<td><code>web.run</code></td>
+<td>search-capable provider; mode not <code>Disabled</code></td>
+</tr>
+<tr>
+<td><code>image-generation</code></td>
+<td>Thread, Config, Tool</td>
+<td><code>image_gen.imagegen</code> on <code>gpt-image-2</code></td>
+<td>OpenAI-auth provider; <code>image_generation</code></td>
+</tr>
+<tr>
+<td><code>queue</code></td>
+<td>Thread</td>
+<td>durable user-message queue, dispatched on idle</td>
+<td>host queue service</td>
+</tr>
+<tr>
+<td><code>history-notes</code></td>
+<td>Thread, Config, Context, Tool</td>
+<td><code>history</code> and <code>notes</code> namespaces</td>
+<td><code>use_history_notes_extension</code>, Codex backend</td>
+</tr>
+<tr>
+<td><code>git-attribution</code></td>
+<td>Thread, Context</td>
+<td><code>git_attribution</code> World State section</td>
+<td>policy fetch, 5 s timeout</td>
+</tr>
+<tr>
+<td><code>agent-message-board</code></td>
+<td>Thread, Tool (MCP mode: Thread, Turn, McpServer)</td>
+<td>board tools in the agent namespace</td>
+<td><a href="ch20-multi-agent.html">Chapter 20</a></td>
+</tr>
+<tr>
+<td><code>multi-env-copy-file</code></td>
+<td>Tool</td>
+<td><code>multi_env_copy_file</code></td>
+<td><code>multi_env_copy_file</code>, off</td>
+</tr>
+<tr>
+<td><code>connectors</code></td>
+<td>none (library)</td>
+<td><code>PluginAppProvider</code> for plugin app declarations</td>
+<td>used by <code>mcp</code></td>
+</tr>
+<tr>
+<td><code>items</code></td>
+<td>none (library)</td>
+<td><code>ExtensionItem</code> display items</td>
+<td>used by Core and protocol</td>
+</tr>
+<tr>
+<td><code>mcp</code></td>
+<td>McpServer, plus Thread, Turn, Config for plugins</td>
+<td>hosted <code>codex_apps</code> server, plugin MCP servers</td>
+<td><a href="ch17-mcp.html">Chapter 17</a></td>
+</tr>
+<tr>
+<td><code>skills</code></td>
+<td>Thread, Config, Context, SkillInvocation, Tool, TurnInput, Turn</td>
+<td>skill catalog and skill tools</td>
+<td><a href="ch18-skills-plugins-hooks.html">Chapter 18</a></td>
+</tr>
+<tr>
+<td><code>guardian-reviewer</code></td>
+<td>none (library)</td>
+<td>review policy and routing</td>
+<td><a href="ch16-network-guardian.html">Chapter 16</a></td>
+</tr>
+<tr>
+<td><code>guardian-v2</code>, <code>guardian-v3</code></td>
+<td>v2: ApprovalReview, Thread, Turn, SkillInvocation, ToolLifecycle;
+v3: Thread, Turn (plus Config as a shadow)</td>
+<td>automatic approval review</td>
+<td><a href="ch16-network-guardian.html">Chapter 16</a></td>
+</tr>
+</tbody>
+</table>
+<p>A few rows need a sentence more. The goal objective is capped at
+4,000 characters. The memories extension injects
+<code>memory_summary.md</code>, truncated to 2,500 tokens, as prompt
+context. When its policy is enabled, git attribution asks the model to
+end commit messages with
+<code>Co-authored-by: Codex &lt;noreply@openai.com&gt;</code>; the
+policy fetch times out after 5 seconds and retries after 30.
+<code>ExtensionItem</code> in <code>items</code> is a
+<code>kind</code>-tagged envelope with three kinds,
+<code>image_gen.generation</code>, <code>clock.sleep</code>, and
+<code>web.search</code>, so Core and the rollout can carry extension
+display items without knowing their schemas.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong>
+IMPLEMENTED: <code>codex-extension-api</code> and the app server’s
+per-thread registry. Feature flags that gate extensions:
+<code>goals</code> STABLE, on by default; <code>memories</code>
+(<code>MemoryTool</code>) STABLE, off; <code>image_generation</code>
+STABLE, on; <code>apps</code> STABLE, on;
+<code>standalone_web_search</code> UNDER DEVELOPMENT, off;
+<code>multi_env_copy_file</code> UNDER DEVELOPMENT, off;
+<code>guardianv2</code> and <code>guardianv3</code> UNDER DEVELOPMENT,
+off; <code>agent_message_board</code> and
+<code>agent_message_board_mcp</code> UNDER DEVELOPMENT, off. History
+notes has no feature flag;
+<code>token_budget.use_history_notes_extension</code> gates it.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A new extension’s tool never appears</td>
+<td>Not installed in <code>thread_extensions</code>, or its gate is
+off</td>
+<td><code>codex-rs/app-server/src/extensions.rs</code>; feature
+state</td>
+</tr>
+<tr>
+<td><code>web.run</code> missing</td>
+<td>Provider lacks web search, or <code>standalone_web_search</code> off
+and no lighter Responses path</td>
+<td><code>standalone_web_search_enabled</code> in
+<code>spec_plan.rs</code></td>
+</tr>
+<tr>
+<td>Approval behaves as if no reviewer exists</td>
+<td>An earlier contributor returned <code>Some</code> first, or all
+returned <code>None</code></td>
+<td>Install order; <code>decide_approval</code></td>
+</tr>
+<tr>
+<td>MCP server config differs from <code>config.toml</code></td>
+<td>A later contributor replaced the same server name</td>
+<td><code>McpServerContributor</code> order</td>
+</tr>
+<tr>
+<td>Extension state missing in a callback</td>
+<td>Stored in the wrong scope, or never seeded at thread start</td>
+<td><code>on_thread_start</code>; which store is passed</td>
+</tr>
+<tr>
+<td>Turn start silently skipped during shutdown</td>
+<td>Admission gate returned no permit</td>
+<td><code>TurnStartAdmission</code></td>
+</tr>
+<tr>
+<td>Item change lost</td>
+<td><code>TurnItemContributor</code> returned <code>Err</code></td>
+<td>Log line “turn item contributor failed”</td>
+</tr>
+<tr>
+<td>Goal tools missing in the app server</td>
+<td>No state database, so <code>thread_extensions</code> skips the goal
+install</td>
+<td><code>state_db</code> in
+<code>codex-rs/app-server/src/extensions.rs</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Where it lives</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Contributor traits</td>
+<td><code>codex:codex-rs/ext/extension-api/src/contributors.rs</code></td>
+<td><code>pub trait ToolContributor</code></td>
+</tr>
+<tr>
+<td>Builder and registry</td>
+<td><code>codex:codex-rs/ext/extension-api/src/registry.rs</code></td>
+<td><code>pub struct ExtensionRegistryBuilder</code></td>
+</tr>
+<tr>
+<td>Typed state</td>
+<td><code>codex:codex-rs/ext/extension-api/src/state.rs</code></td>
+<td><code>pub struct ExtensionData</code></td>
+</tr>
+<tr>
+<td>Prompt slots</td>
+<td><code>codex:codex-rs/ext/extension-api/src/contributors/prompt.rs</code></td>
+<td><code>pub enum PromptSlot</code></td>
+</tr>
+<tr>
+<td>Per-thread install</td>
+<td><code>codex:codex-rs/app-server/src/extensions.rs</code></td>
+<td><code>pub(crate) fn thread_extensions</code></td>
+</tr>
+<tr>
+<td>Turn hooks in Core</td>
+<td><code>codex:codex-rs/core/src/tasks/lifecycle.rs</code></td>
+<td><code>emit_turn_start_lifecycle</code></td>
+</tr>
+<tr>
+<td>Extension tools in Core</td>
+<td><code>codex:codex-rs/core/src/tools/spec_plan.rs</code></td>
+<td><code>pub(crate) fn extension_tool_executors</code></td>
+</tr>
+<tr>
+<td>Example extension</td>
+<td><code>codex:codex-rs/ext/extension-api/examples/enabled_extensions/shared_state_extension.rs</code></td>
+<td><code>struct StyleContributor</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Why does the goal extension register the same value six
+times?</strong><br />
+Each hook has its own trait and list, so one struct registers once per
+contributor family it implements.</p>
+<p><strong>What decides which approval-review contributor
+answers?</strong><br />
+Registration order; <code>decide_approval</code> returns the first
+<code>Some</code>, and <code>None</code> everywhere falls back to the
+user flow.</p>
+<p><strong>Where does an extension keep per-turn state?</strong><br />
+In the turn’s <code>ExtensionData</code> store, keyed by its own private
+type through <code>get</code> or <code>get_or_init</code>.</p>
+<p><strong>Can a tool-lifecycle contributor change a tool’s
+arguments?</strong><br />
+No; it only observes, and calls blocked by pre-tool hooks never reach
+<code>on_tool_start</code>. Hooks change payloads.</p>
+<p><strong>Does installing an extension mean the model sees its
+tools?</strong><br />
+No; the extension may contribute nothing for its config, and Core’s spec
+plan can still drop <code>web.run</code> or
+<code>image_gen.imagegen</code>.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch18-skills-plugins-hooks.html">&larr; 18. Skills, Plugins, and Hooks</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch20-multi-agent.html">20. Many Agents, One Tree &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

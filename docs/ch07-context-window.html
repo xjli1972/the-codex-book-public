@@ -1,0 +1,681 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7. Building the Context Window | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch06-model-client.html">&larr; 6. Talking to the Model</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch08-compaction.html">8. Compaction and the Token Budget &rarr;</a></nav>
+<main>
+<h1 id="building-the-context-window">7. Building the Context Window</h1>
+<div class="bigidea">
+<p>Codex builds the model’s context window as an append-only log. On the
+first step of a window it renders every piece of world state in full; on
+later steps each section compares itself with a stored snapshot and
+appends only what changed. The bytes already sent never change, so the
+provider’s prompt cache keeps matching the prefix.</p>
+</div>
+<p><a href="ch06-model-client.html">Chapter 6</a> showed that every
+sampling request resends the whole conversation. This chapter explains
+what that conversation contains and in what order. Some of it is the
+user’s own words and the model’s replies. The rest is context the
+harness supplies: instructions, the permission rules, the project’s
+AGENTS.md files, the working directory and shell, and the skills and
+tools on offer.</p>
+<p>The hard part is change. A user can switch directories, approval
+policies, or models in the middle of a thread, and an AGENTS.md file can
+change on disk. Codex must tell the model without rewriting what it
+already sent. The answer is a small state machine per kind of context,
+called a world-state section, plus a normalization pass that runs on a
+copy of history just before each request.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch07-context-window.png"
+alt="Turn settings and AGENTS.md files feed an ordered WorldState; on the first step of a window it renders the initial context in full and writes prefix items into the ContextManager, while on later steps it renders only a diff and appends small messages; the user’s message is appended too; for_prompt normalizes a clone of history into Prompt.input for the request builder." />
+<figcaption aria-hidden="true">Turn settings and AGENTS.md files feed an
+ordered WorldState; on the first step of a window it renders the initial
+context in full and writes prefix items into the ContextManager, while
+on later steps it renders only a diff and appends small messages; the
+user’s message is appended too; for_prompt normalizes a clone of history
+into Prompt.input for the request builder.</figcaption>
+</figure>
+<p>Follow the arrows from left to right. Turn settings and AGENTS.md
+files become sections of a <code>WorldState</code>, rebuilt for every
+step. The solid green path runs once per context window:
+<code>render_full</code> produces the initial context, which
+<code>assemble_initial_context</code> groups into a few messages at the
+front of history. The dashed purple path runs on every later step:
+<code>render_history_diff</code> compares each section with its stored
+snapshot and appends only what changed. The user’s message joins the
+same history. Just before sampling,
+<code>ContextManager::for_prompt</code> normalizes a clone of that
+history, and the result becomes <code>Prompt.input</code> for the
+request builder from <a href="ch06-model-client.html">Chapter 6</a>.</p>
+<h2 id="the-order-of-the-input-array">The order of the input array</h2>
+<p>A snapshot test in <code>codex-rs/core/tests/suite/snapshots/</code>
+records the model-visible layout of two turns, where the second turn
+changes the working directory and the approval policy. The first request
+looks like this:</p>
+<pre class="text"><code>00:message/developer:
+    &lt;MODEL_INSTRUCTIONS&gt;
+01:message/developer[3]:
+    [01] &lt;SKILLS_INSTRUCTIONS&gt;
+    [02] &lt;PERMISSIONS_INSTRUCTIONS&gt;
+    [03] &lt;tools&gt; Deferred tool namespaces: ... &lt;/tools&gt;
+02:message/user:
+    &lt;ENVIRONMENT_CONTEXT&gt;
+03:message/user:
+    first turn</code></pre>
+<p>The general order comes from
+<code>Session::assemble_initial_context</code> in
+<code>codex-rs/core/src/session/mod.rs</code>. The table lists the slots
+of a new window.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Slot</th>
+<th>Role</th>
+<th>Content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prefix</td>
+<td>developer</td>
+<td>Base instructions and tool declarations, in incremental-tools
+windows</td>
+</tr>
+<tr>
+<td>Bundle</td>
+<td>developer</td>
+<td>One merged message: developer instructions, then world-state
+developer fragments</td>
+</tr>
+<tr>
+<td>Standalone</td>
+<td>developer</td>
+<td>Items that must stay separate, such as multi-agent role
+instructions</td>
+</tr>
+<tr>
+<td>Mode</td>
+<td>developer</td>
+<td>The multi-agent mode message, if any</td>
+</tr>
+<tr>
+<td>Context</td>
+<td>user</td>
+<td>One merged message: AGENTS.md, then environment context</td>
+</tr>
+<tr>
+<td>Guardian</td>
+<td>developer</td>
+<td>The policy prompt, only for guardian reviewer sessions</td>
+</tr>
+<tr>
+<td>Managed</td>
+<td>developer</td>
+<td>Administrator-required developer instructions, last</td>
+</tr>
+</tbody>
+</table>
+<p>In a window without incremental tools, such as one for the non-Lite
+<code>gpt-5.5</code>, the base instructions are not in history; the
+request builder adds them in front of everything on each request
+(Chapter 6). Incremental tools are the default for the Lite catalog
+models. The user’s first message follows the initial context.</p>
+<p><code>assemble_initial_context</code> sorts each rendered fragment
+into these slots by role and by the fragment’s opening marker. The core
+of that sort, from <code>codex-rs/core/src/session/mod.rs</code>:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="cf">match</span> fragment<span class="op">.</span>role() <span class="op">{</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;developer&quot;</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> fragment<span class="op">.</span>markers()<span class="op">.</span><span class="dv">0</span> <span class="op">==</span> <span class="pp">ModelSwitchInstructions::</span>type_markers()<span class="op">.</span><span class="dv">0</span> <span class="op">=&gt;</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>    <span class="op">{</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>        <span class="co">// New-model instructions must precede the rest of the developer context.</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>        developer_sections<span class="op">.</span>insert(<span class="dv">0</span><span class="op">,</span> fragment<span class="op">.</span>render_fragment())<span class="op">;</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;developer&quot;</span> <span class="cf">if</span> fragment<span class="op">.</span>markers()<span class="op">.</span><span class="dv">0</span> <span class="op">==</span> MULTI_AGENT_MODE_OPEN_TAG <span class="op">=&gt;</span> <span class="op">{</span></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>        initial_multi_agent_mode <span class="op">=</span> <span class="cn">Some</span>(fragment)<span class="op">;</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>    <span class="co">// ...</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;developer&quot;</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> update<span class="op">.</span>placement <span class="op">==</span> <span class="pp">Placement::</span>Standalone</span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a>            <span class="op">&amp;&amp;</span> fragment<span class="op">.</span>markers()<span class="op">.</span><span class="dv">0</span><span class="op">.</span>is_empty() <span class="op">=&gt;</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>    <span class="op">{</span></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a>        standalone_items<span class="op">.</span>push(fragment<span class="op">.</span>render_fragment()<span class="op">.</span>into())<span class="op">;</span></span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb2-18"><a href="#cb2-18" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;developer&quot;</span> <span class="op">=&gt;</span> developer_sections<span class="op">.</span>push(fragment<span class="op">.</span>render_fragment())<span class="op">,</span></span>
+<span id="cb2-19"><a href="#cb2-19" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;user&quot;</span> <span class="op">=&gt;</span> contextual_user_sections<span class="op">.</span>push(fragment<span class="op">.</span>render_fragment())<span class="op">,</span></span>
+<span id="cb2-20"><a href="#cb2-20" aria-hidden="true" tabindex="-1"></a>    _ <span class="op">=&gt;</span> <span class="op">{}</span></span>
+<span id="cb2-21"><a href="#cb2-21" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>Merging keeps related instructions in one message, as separate
+content parts in a fixed order. The model sees one developer briefing
+and one contextual user message per window, not a scatter of small
+messages.</p>
+<h2 id="world-state-sections-snapshots-and-diffs">World state: sections,
+snapshots, and diffs</h2>
+<h3 id="the-section-contract">The section contract</h3>
+<p>Each kind of context implements <code>WorldStateSection</code> from
+<code>codex-rs/core/src/context/world_state/mod.rs</code>. A section has
+a stable string <code>ID</code>, which rollouts persist, and a
+<code>Snapshot</code> type that holds only the data needed to decide
+what the model must be told next. Its one required method is
+<code>render_diff</code>. It receives a
+<code>PreviousSectionState</code>, which is <code>Absent</code> (the
+model has never seen this section), <code>Unknown</code> (history shows
+the section but the typed snapshot is gone), or
+<code>Known(&amp;snapshot)</code>. It returns an optional new snapshot
+and a list of <code>WorldStateUpdate</code> values.</p>
+<p>Each update carries a <code>Placement</code>. <code>Prefix</code>
+items go at the very front of a new window, <code>Standalone</code>
+items get their own message, and <code>Mergeable</code> fragments join
+neighbors of the same role. <code>merge_world_state_updates</code> in
+<code>context_manager/updates.rs</code> applies that rule.</p>
+<p><code>WorldState</code> stores sections in an <code>IndexMap</code>,
+so render order equals registration order.
+<code>Session::build_world_state_for_step</code> in
+<code>core/src/session/world_state.rs</code> registers them in a fixed
+sequence: command sessions, top-level tools, the model, an optional
+token budget, context-window guidance, realtime state, AGENTS.md,
+permissions, collaboration mode, persistent mode, environments, apps,
+plugins, deferred tools, extension sections, multi-agent hints, the
+model catalog, and managed developer instructions. One extension section
+is special: <code>add_extension_section</code> moves
+<code>host_skills</code> to just before permissions, which is why skills
+come first in the bundle above.</p>
+<h3 id="full-render-and-diff-render">Full render and diff render</h3>
+<p><code>WorldState::render_full</code> renders every section as
+<code>Absent</code>, so each produces its complete text.
+<code>render_history_diff</code> looks up each section’s stored
+snapshot. If none exists, it searches retained history for the section’s
+earlier fragment, which is how threads written by older versions
+migrate. Most sections return no updates when nothing changed.</p>
+<p>The first step of a thread calls
+<code>try_publish_initial_context</code>, which renders in full and
+appends the result. Every later step calls
+<code>record_context_updates_and_set_reference_context_item</code>,
+which renders a diff, appends the merged items, and stores the new
+snapshot as the baseline. A one-permit <code>Semaphore</code> ensures
+that only one publisher installs the initial prefix.</p>
+<p>The snapshots are persisted, not just held in memory.
+<code>publish_step_context</code> writes a
+<code>RolloutItem::WorldState</code> whose <code>WorldStateItem</code>
+is either a full baseline or a patch; the protocol type’s doc comment
+calls it “persisted comparison state used to resume model-visible
+world-state diffing.” A resumed thread therefore diffs against what the
+model actually saw before the restart, not against an empty state, and
+does not resend the whole context (Chapter 24 covers resume).</p>
+<p>A snapshot is compact. The permissions section stores a SHA-1
+fingerprint of its rendered text, a <code>WorldStateHash</code>, not the
+text itself. The environment section stores structured fields, so its
+diff can name just the fields that moved. The environment section’s own
+snapshot test shows a change of date, time zone, network rules, and
+file-system profile, with the working directory unchanged:</p>
+<pre class="text"><code>&lt;environment_context&gt;
+  &lt;current_date&gt;2026-06-20&lt;/current_date&gt;
+  &lt;timezone&gt;America/Los_Angeles&lt;/timezone&gt;
+  &lt;network enabled=&quot;true&quot;&gt;&lt;allowed&gt;new.example.com&lt;/allowed&gt;&lt;denied&gt;blocked.example.com&lt;/denied&gt;&lt;/network&gt;
+  &lt;filesystem&gt;&lt;permission_profile type=&quot;external&quot;&gt;&lt;file_system type=&quot;external&quot; /&gt;&lt;/permission_profile&gt;&lt;/filesystem&gt;
+&lt;/environment_context&gt;</code></pre>
+<h3 id="why-diffs-keep-the-prefix-stable">Why diffs keep the prefix
+stable</h3>
+<p>The design is a memento plus an event log. Each section remembers
+what the model last saw, and changes are appended as new events rather
+than written over old ones. The test
+<code>overrides_turn_context_but_keeps_cached_prefix_and_key_constant</code>
+checks the outcome: after a turn override, the first request is still an
+exact prefix of the second. Editing the original permissions message in
+place would have been simpler to read, but it would break the cached
+prefix at item 1 and make every later token a cache miss.</p>
+<p>The cost is that stale context stays in the window. After two
+directory changes, history holds three environment messages, and the
+model must treat the latest as current. Compaction (Chapter 8) is what
+finally clears them, because it renders a fresh full context for the new
+window.</p>
+<h2 id="instructions-from-config-policy-and-administrators">Instructions
+from config, policy, and administrators</h2>
+<p>Three instruction sources sit in the developer bundle or next to it.
+The <code>developer_instructions</code> config value goes first in the
+merged bundle. Guardian reviewer sessions are the exception:
+<code>assemble_initial_context</code> keeps their policy prompt out of
+the bundle as its own <code>GuardianPolicy</code> message, so “the
+guardian subagent sees a distinct, easy-to-audit instruction block.”
+Administrator requirements can add
+<code>additional_developer_instructions</code>, which render as a
+<code>ManagedDeveloperInstructions</code> message placed last.</p>
+<h3 id="permission-and-sandbox-instructions">Permission and sandbox
+instructions</h3>
+<p><code>PermissionsState</code> renders a
+<code>&lt;permissions instructions&gt;</code> developer fragment that
+describes the sandbox and the approval policy in words the model can act
+on. Its section test shows the read-only case:</p>
+<pre class="text"><code>&lt;permissions instructions&gt;
+Read only.
+Ask for approval.
+&lt;/permissions instructions&gt;</code></pre>
+<p>The real text is longer and comes partly from the model’s catalog
+messages; the test uses stub descriptions. When the profile changes to
+full access, the diff appends a new block that reads “Full access.” With
+the <code>per_environment_context</code> feature, the section emits one
+<code>&lt;environment id="..."&gt;</code> block per environment. Setting
+<code>include_permissions_instructions = false</code> swaps in
+<code>CompactPermissionsState</code>, which keeps only the approved
+command prefixes. <a href="ch13-approvals.html">Chapters 13</a> and 14
+explain the policies themselves.</p>
+<h2 id="agents.md">AGENTS.md</h2>
+<h3 id="discovery">Discovery</h3>
+<p>AGENTS.md files are the project’s instructions to the agent.
+<code>load_project_instructions</code> in
+<code>codex-rs/core/src/agents_md.rs</code> returns nothing when the
+active project is untrusted or <code>project_doc_max_bytes</code> is 0.
+Otherwise <code>agents_md_paths</code> finds the project root by walking
+up from the working directory to the nearest directory that contains a
+<code>project_root_markers</code> entry, <code>.git</code> by default.
+It then checks every directory from the root down to the working
+directory, inclusive. In each directory,
+<code>candidate_filenames</code> tries <code>AGENTS.override.md</code>,
+then <code>AGENTS.md</code>, then each
+<code>project_doc_fallback_filenames</code> entry, and keeps only the
+first file it finds. Fallback names that are <code>.</code>,
+<code>..</code>, or contain a path separator are ignored with a
+warning.</p>
+<p>A global file comes from the Codex home directory.
+<code>CodexHomeUserInstructionsProvider</code> prefers
+<code>AGENTS.override.md</code> over <code>AGENTS.md</code> there, takes
+the first non-empty file, and keeps the last good value if a later read
+fails.</p>
+<h3 id="the-byte-budget">The byte budget</h3>
+<p>Project files share one byte budget across all files and
+environments:</p>
+<p><span class="math display" style="display:block;margin:1em 0;text-align:center;overflow-x:auto;overflow-y:hidden"><svg aria-label="b_i = \min\left(s_i,\ R_i\right), \qquad R_1 = B, \qquad R_{i+1} = R_i - b_i \tag{7.1}" style="vertical-align: -0.566ex; min-width: 62.904ex;" xmlns="http://www.w3.org/2000/svg" width="100%" height="2.262ex" role="img" focusable="false"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(0.0181,-0.0181) translate(0, -750)"><g><g transform="translate(2856,0) translate(-2856,0)"><g transform="translate(0 750) matrix(1 0 0 -1 0 0) scale(55.25)"><svg preserveAspectRatio="xMidYMid" viewBox="11045.7 -750 1 1000"><g transform="matrix(1 0 0 -1 0 0)"><g><g><g><g><path d="M281 445C245 445 209 428 174 394L243 679C241 688 238 694 226 694C193 694 120 685 107 684C92 682 84 675 84 660C84 650 93 645 112 645C131 645 157 646 157 632C157 628 152 608 143 571L63 249C52 207 47 173 47 148C47 62 93-11 175-11C240-11 297 22 347 89C392 151 415 216 415 283C415 370 364 445 281 445M279 415C318 415 337 385 337 326C337 299 331 263 319 218C297 133 268 75 233 44C213 27 194 19 175 19C134 19 114 51 114 115C114 137 119 170 129 214L151 304C154 319 159 330 165 338C204 389 242 415 279 415Z"></path></g><g transform="translate(462,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g><g transform="translate(1033.7,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(2089.5,0)"><path d="M315 413C361 413 384 378 384 307L384 79C384 60 381 48 374 44C367 40 344 38 307 38L307 0L423 3L538 0L538 38C501 38 479 40 472 44C465 48 461 60 461 79L461 259C461 339 513 413 590 413C637 413 660 378 660 307L660 79C660 60 656 48 649 44C642 40 619 38 582 38L582 0L698 3L813 0L813 38C781 38 760 39 750 42C740 45 736 52 736 64L736 251C736 298 734 331 731 350C721 411 676 442 597 442C534 442 487 413 455 354C441 413 397 442 322 442C259 442 211 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L148 3L263 0L263 38C226 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 238 413 315 413Z"></path><path d="M194 601C194 631 169 657 139 657C109 657 83 631 83 601C83 571 108 544 138 544C169 544 194 570 194 601M143 3L247 0L247 39C214 39 194 41 188 45C182 49 180 60 180 78L180 445L37 433L37 395C70 395 91 392 98 387C105 382 108 368 108 345L108 79C108 60 105 48 98 44C91 40 69 39 33 39L33 0Z" transform="translate(833,0)"></path><path d="M314 413C359 413 382 378 382 307L382 79C382 60 379 48 372 44C365 40 343 38 306 38L306 0L421 3L535 0L535 38C503 38 482 39 472 42C462 45 458 52 458 64L458 251C458 298 457 331 454 350C444 411 399 442 320 442C257 442 210 412 179 352L179 442L32 431L32 393C68 393 90 390 98 384C106 378 109 365 109 342L109 79C109 60 105 48 98 44C91 40 69 38 32 38L32 0L147 3L261 0L261 38C224 38 203 40 196 44C189 48 185 60 185 79L185 259C185 340 236 413 314 413Z" transform="translate(1111,0)"></path></g><g transform="translate(3923.2,0)"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><g><path d="M420 354C420 411 362 442 300 442C237 442 192 423 165 385C142 352 130 322 130 295C130 242 165 208 234 193C263 188 285 181 302 173C323 164 333 147 333 123C333 105 325 85 308 62C287 33 250 18 197 18C143 18 108 33 92 62C124 61 151 87 151 119C151 144 138 157 111 157C75 157 52 124 52 88C52 22 124-11 196-11C271-11 325 11 357 56C384 93 397 126 397 156C397 199 376 231 335 252C304 263 280 270 265 273C230 282 194 285 194 328C194 381 244 413 300 413C342 413 369 400 382 375C360 371 337 352 337 327C337 306 348 295 371 295C402 295 420 323 420 354Z"></path></g><g transform="translate(502,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g><g transform="translate(1185,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(1629.6,0)"></g><g transform="translate(1961.6,0)"><g><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g><g transform="translate(792,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g><g transform="translate(3047.6,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g><g transform="translate(7526.4,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(7804.4,0)"></g><g transform="translate(9971.1,0)"><g><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g><g transform="translate(792,-150) scale(0.707)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g></g><g transform="translate(11444.4,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(12500.2,0)"><path d="M756 543C756 634 666 683 568 683L236 683C213 683 203 682 203 659C203 643 223 644 235 644C265 643 283 641 288 640C293 639 295 636 295 631C295 629 294 623 291 613L159 82C154 60 144 47 129 42C122 40 104 39 73 39C52 39 42 31 42 15C42 5 52 0 73 0L426 0C491 0 551 20 608 59C671 102 703 155 703 217C703 296 638 344 567 358C655 379 756 446 756 543M554 644C623 644 658 612 658 547C658 496 638 454 596 420C554 386 507 370 456 370L317 370L377 610C385 644 385 644 427 644M582 299C596 276 603 253 603 228C603 176 583 131 542 94C501 57 455 39 402 39L267 39C257 39 250 39 246 40C240 40 237 42 237 45C237 46 237 49 238 53C269 180 293 276 309 340L493 340C536 340 565 326 582 299Z"></path></g><g transform="translate(13259.2,0)"><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z"></path></g><g transform="translate(13537.2,0)"></g><g transform="translate(15703.9,0)"><g><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g><g transform="translate(792,-150) scale(0.707)"><g><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g><g transform="translate(345,0)"><path d="M698 274L413 274L413 559C413 575 405 583 389 583C373 583 365 575 365 559L365 274L80 274C64 274 56 266 56 250C56 234 64 226 80 226L365 226L365-59C365-75 373-83 389-83C405-83 413-75 413-59L413 226L698 226C714 226 722 234 722 250C722 263 711 274 698 274Z"></path></g><g transform="translate(1123,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path></g></g></g><g transform="translate(17971.3,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(19027,0)"><g><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g><g transform="translate(792,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g><g transform="translate(20335.2,0)"><path d="M698 270L80 270C64 270 56 263 56 250C56 237 64 230 80 230L698 230C714 230 722 237 722 250C722 262 710 270 698 270Z"></path></g><g transform="translate(21335.4,0)"><g><path d="M281 445C245 445 209 428 174 394L243 679C241 688 238 694 226 694C193 694 120 685 107 684C92 682 84 675 84 660C84 650 93 645 112 645C131 645 157 646 157 632C157 628 152 608 143 571L63 249C52 207 47 173 47 148C47 62 93-11 175-11C240-11 297 22 347 89C392 151 415 216 415 283C415 370 364 445 281 445M279 415C318 415 337 385 337 326C337 299 331 263 319 218C297 133 268 75 233 44C213 27 194 19 175 19C134 19 114 51 114 115C114 137 119 170 129 214L151 304C154 319 159 330 165 338C204 389 242 415 279 415Z"></path></g><g transform="translate(462,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g></g></g></g></svg><svg preserveAspectRatio="xMaxYMid" viewBox="2056 -750 1 1000"><g transform="matrix(1 0 0 -1 0 0)"><g id="mjx-eqn:7.1"><g><path d="M318-248C327-248 332-243 332-234C332-231 330-227 327-223C275-183 233-117 202-26C175 53 161 131 161 208L161 292C161 369 175 447 202 526C233 617 275 683 327 723C330 726 332 730 332 734C332 743 327 748 318 748C317 748 314 747 311 745C251 699 201 631 160 540C121 453 101 371 101 292L101 208C101 129 121 47 160-40C201-131 251-199 311-245C314-247 317-248 318-248Z"></path></g><g transform="translate(389,0)"><path d="M475 604C482 613 485 626 485 644L243 644C174 644 135 648 128 657C125 660 122 667 120 676L89 676L55 464L88 464C98 520 106 550 112 555C115 558 146 560 205 560L401 560L295 410C214 295 174 171 174 36C174-3 190-22 223-22C256-22 272-3 272 36L272 87C272 239 296 349 343 416Z"></path><path d="M192 53C192 82 168 106 139 106C110 106 86 82 86 53C86 24 110 0 139 0C168 0 192 24 192 53Z" transform="translate(500,0)"></path><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z" transform="translate(778,0)"></path></g><g transform="translate(1667,0)"><path d="M78-245C138-199 188-131 229-40C268 47 288 129 288 208L288 292C288 371 268 453 229 540C188 631 138 699 78 745C75 747 72 748 71 748C62 748 57 743 57 734C57 730 59 726 62 723C114 683 156 617 187 526C214 447 228 369 228 292L228 208C228 131 214 53 187-26C156-117 114-183 62-223C59-227 57-231 57-234C57-243 62-248 71-248C72-248 75-247 78-245Z"></path></g></g></g></svg></g></g></g></g></svg></span></p>
+<p>where
+<span class="math inline"><svg aria-label="s_i" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="1.801ex" height="1.357ex" role="img" focusable="false" viewBox="0 -442 796 599.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M420 354C420 411 362 442 300 442C237 442 192 423 165 385C142 352 130 322 130 295C130 242 165 208 234 193C263 188 285 181 302 173C323 164 333 147 333 123C333 105 325 85 308 62C287 33 250 18 197 18C143 18 108 33 92 62C124 61 151 87 151 119C151 144 138 157 111 157C75 157 52 124 52 88C52 22 124-11 196-11C271-11 325 11 357 56C384 93 397 126 397 156C397 199 376 231 335 252C304 263 280 270 265 273C230 282 194 285 194 328C194 381 244 413 300 413C342 413 369 400 382 375C360 371 337 352 337 327C337 306 348 295 371 295C402 295 420 323 420 354Z"></path></g><g transform="translate(502,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g></g></g></svg></span>
+is the size of the
+<span class="math inline"><svg aria-label="i" style="vertical-align: -0.025ex;" xmlns="http://www.w3.org/2000/svg" width="0.781ex" height="1.52ex" role="img" focusable="false" viewBox="0 -661 345 672"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g></g></svg></span>-th
+file in root-to-cwd order,
+<span class="math inline"><svg aria-label="b_i" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="1.71ex" height="1.927ex" role="img" focusable="false" viewBox="0 -694 756 851.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M281 445C245 445 209 428 174 394L243 679C241 688 238 694 226 694C193 694 120 685 107 684C92 682 84 675 84 660C84 650 93 645 112 645C131 645 157 646 157 632C157 628 152 608 143 571L63 249C52 207 47 173 47 148C47 62 93-11 175-11C240-11 297 22 347 89C392 151 415 216 415 283C415 370 364 445 281 445M279 415C318 415 337 385 337 326C337 299 331 263 319 218C297 133 268 75 233 44C213 27 194 19 175 19C134 19 114 51 114 115C114 137 119 170 129 214L151 304C154 319 159 330 165 338C204 389 242 415 279 415Z"></path></g><g transform="translate(462,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g></g></g></svg></span>
+is the number of bytes loaded from it,
+<span class="math inline"><svg aria-label="R_i" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="2.457ex" height="1.902ex" role="img" focusable="false" viewBox="0 -683 1086 840.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g><g transform="translate(792,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g></g></g></svg></span>
+is the budget left before it, and
+<span class="math inline"><svg aria-label="B" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="1.717ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 759 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M756 543C756 634 666 683 568 683L236 683C213 683 203 682 203 659C203 643 223 644 235 644C265 643 283 641 288 640C293 639 295 636 295 631C295 629 294 623 291 613L159 82C154 60 144 47 129 42C122 40 104 39 73 39C52 39 42 31 42 15C42 5 52 0 73 0L426 0C491 0 551 20 608 59C671 102 703 155 703 217C703 296 638 344 567 358C655 379 756 446 756 543M554 644C623 644 658 612 658 547C658 496 638 454 596 420C554 386 507 370 456 370L317 370L377 610C385 644 385 644 427 644M582 299C596 276 603 253 603 228C603 176 583 131 542 94C501 57 455 39 402 39L267 39C257 39 250 39 246 40C240 40 237 42 237 45C237 46 237 49 238 53C269 180 293 276 309 340L493 340C536 340 565 326 582 299Z"></path></g></g></g></svg></span>
+is <code>project_doc_max_bytes</code>, which defaults to
+<span class="math inline"><svg aria-label="32 \times 1024 = 32{,}768" style="vertical-align: -0.437ex;" xmlns="http://www.w3.org/2000/svg" width="18.855ex" height="1.968ex" role="img" focusable="false" viewBox="0 -677 8334 870"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(500,0)"></path></g><g transform="translate(1222.2,0)"><path d="M630 32C630 39 628 44 623 49L422 250L623 451C628 456 630 461 630 468C630 481 620 491 607 491C600 491 595 489 590 484L389 283L188 484C183 489 178 491 171 491C158 491 148 481 148 468C148 461 150 456 155 451L356 250L155 49C150 44 148 39 148 32C148 19 158 9 171 9C178 9 183 11 188 16L389 217L590 16C595 11 600 9 607 9C620 9 630 19 630 32Z"></path></g><g transform="translate(2222.4,0)"><path d="M269 666C228 624 168 603 89 603L89 564C141 564 184 572 217 588L217 82C217 64 213 52 204 47C195 42 170 39 130 39L95 39L95 0C120 2 174 3 257 3C340 3 394 2 419 0L419 39L384 39C343 39 318 42 310 47C302 52 297 64 297 82L297 636C297 660 295 666 269 666Z"></path><path d="M249-22C390-22 460 92 460 320C460 473 428 575 365 625C330 652 291 666 250 666C109 666 39 551 39 320C39 136 88-22 249-22M361 524C368 489 371 425 371 332C371 240 367 172 360 128C347 48 310 8 249 8C226 8 203 17 182 34C155 57 139 104 132 176C129 201 128 253 128 332C128 419 131 480 136 513C145 568 163 603 191 618C213 630 232 636 249 636C314 636 350 583 361 524Z" transform="translate(500,0)"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(1000,0)"></path><path d="M353 677C344 677 336 672 330 663L28 199L28 163L289 163L289 81C289 63 285 51 278 46C271 41 252 39 219 39L194 39L194 0C223 2 269 3 331 3C393 3 439 2 468 0L468 39L443 39C410 39 391 41 384 46C377 51 373 63 373 81L373 163L471 163L471 202L373 202L373 660C373 670 366 677 353 677M295 553L295 202L67 202Z" transform="translate(1500,0)"></path></g><g transform="translate(4500.2,0)"><path d="M698 367L80 367C64 367 56 359 56 344C56 329 64 321 80 321L698 321C714 321 722 329 722 344C722 356 711 367 698 367M698 179L80 179C64 179 56 171 56 156C56 141 64 133 80 133L698 133C714 133 722 141 722 156C722 169 711 179 698 179Z"></path></g><g transform="translate(5556,0)"><path d="M303 353C369 378 431 441 431 526C431 569 410 604 369 631C333 654 292 666 246 666C201 666 162 654 127 631C88 605 68 571 68 528C68 495 90 472 122 472C154 472 176 495 176 527C176 560 157 578 119 580C145 615 186 633 242 633C302 633 332 598 332 527C332 485 324 450 309 421C282 373 245 364 183 364C171 362 165 357 165 348C165 333 172 333 192 333L235 333C310 333 348 280 348 173C348 88 317 14 241 14C176 14 128 36 99 80C134 79 160 105 160 139C160 173 135 198 101 198C62 198 42 178 42 137C42 88 64 49 108 18C147-9 193-22 244-22C301-22 350-3 393 34C436 71 457 117 457 173C457 267 383 332 303 353Z"></path><path d="M237 666C186 666 143 648 106 612C69 576 50 534 50 483C50 449 75 424 106 424C136 424 161 450 161 480C161 513 137 536 105 536C102 536 100 536 98 535C117 584 161 627 224 627C306 627 352 556 352 470C352 403 318 331 250 255L62 43C49 28 50 29 50 0L421 0L450 180L417 180C409 129 402 100 396 91C391 86 361 84 306 84L139 84L236 179C304 243 390 312 419 365C439 400 449 435 449 470C449 588 357 666 237 666Z" transform="translate(500,0)"></path><path d="M139 106C107 106 86 82 86 50C86 20 109-5 139-5C153-5 165-1 174 8L175 0C175-63 154-117 112-160C105-168 101-174 101-178C101-188 105-193 114-193C123-193 135-181 152-158C186-110 203-57 203 0C203 53 185 106 139 106Z" transform="translate(1000,0)"></path><path d="M475 604C482 613 485 626 485 644L243 644C174 644 135 648 128 657C125 660 122 667 120 676L89 676L55 464L88 464C98 520 106 550 112 555C115 558 146 560 205 560L401 560L295 410C214 295 174 171 174 36C174-3 190-22 223-22C256-22 272-3 272 36L272 87C272 239 296 349 343 416Z" transform="translate(1278,0)"></path><path d="M383 504C416 504 432 521 432 555C432 627 378 666 304 666C221 666 155 627 106 548C63 480 42 403 42 316C42 189 65 100 112 47C152 1 198-22 251-22C312-22 362 1 401 47C438 91 457 144 457 205C457 266 439 318 403 361C365 407 316 431 257 431C205 431 165 402 138 346L138 352C138 465 166 561 226 605C252 624 279 633 306 633C342 633 368 623 385 602C351 602 334 583 334 553C334 525 355 504 383 504M344 340C355 317 361 272 361 206C361 141 356 98 345 76C325 35 294 14 251 14C222 14 200 24 184 44C171 60 162 74 158 85C146 116 140 163 140 227C140 255 144 282 151 308C164 355 201 399 256 399C295 399 325 379 344 340Z" transform="translate(1778,0)"></path><path d="M250 666C201 666 158 650 122 618C86 586 68 546 68 497C68 456 83 419 113 386C120 378 142 361 179 335C88 288 42 227 42 153C42 100 64 57 107 24C147-7 194-22 249-22C305-22 354-4 395 32C436 68 457 115 457 170C457 216 441 257 408 294C396 307 365 330 316 361C393 402 431 454 431 515C431 606 344 666 250 666M379 515C379 463 348 418 286 381L167 459C136 479 120 505 120 536C120 596 185 633 249 633C318 633 379 584 379 515M250 14C168 14 99 73 99 153C99 220 136 274 210 315L328 240C376 209 400 174 400 134C400 62 325 14 250 14Z" transform="translate(2278,0)"></path></g></g></g></svg></span>
+bytes (<code>DEFAULT_PROJECT_DOC_MAX_BYTES</code>). A file larger than
+<span class="math inline"><svg aria-label="R_i" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="2.457ex" height="1.902ex" role="img" focusable="false" viewBox="0 -683 1086 840.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g><g transform="translate(792,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g></g></g></svg></span>
+is cut to
+<span class="math inline"><svg aria-label="R_i" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="2.457ex" height="1.902ex" role="img" focusable="false" viewBox="0 -683 1086 840.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g><g transform="translate(792,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g></g></g></svg></span>
+bytes with a warning such as “Loaded only … bytes”; once
+<span class="math inline"><svg aria-label="R_i" style="vertical-align: -0.357ex;" xmlns="http://www.w3.org/2000/svg" width="2.457ex" height="1.902ex" role="img" focusable="false" viewBox="0 -683 1086 840.8"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><g><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g><g transform="translate(792,-150) scale(0.707)"><path d="M284 621C284 648 271 661 244 661C216 661 188 633 188 605C188 578 202 565 229 565C257 565 284 593 284 621M259 138C237 59 205 19 164 19C151 19 144 28 144 47C144 64 173 150 232 306C240 329 244 347 244 360C244 409 210 445 161 445C118 445 84 420 59 369C39 328 29 301 29 288C29 279 34 275 45 275C58 275 60 281 64 295C87 375 118 415 158 415C171 415 178 406 178 387C178 373 175 357 168 338C145 275 121 208 101 155C86 115 78 88 78 74C78 25 114-11 162-11C205-11 239 14 264 64C283 103 293 130 293 145C293 154 288 159 277 159C274 159 259 150 259 138Z"></path></g></g></g></g></svg></span>
+reaches 0, later files are skipped with a warning. A file that is empty
+or only whitespace is dropped and leaves
+<span class="math inline"><svg aria-label="R" style="vertical-align: -0.05ex;" xmlns="http://www.w3.org/2000/svg" width="1.717ex" height="1.595ex" role="img" focusable="false" viewBox="0 -683 759 705"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M739 531C739 582 713 621 662 649C621 672 572 683 517 683L235 683C212 683 202 682 202 659C202 652 205 647 211 646C221 645 229 644 234 644C264 643 281 641 286 640C291 639 294 636 294 631C294 629 293 623 290 613L158 82C153 60 143 46 128 41C121 39 103 38 72 38C50 38 41 37 41 15C41 4 47-1 59 0L183 3L309 0C325-1 333 8 333 23C333 33 322 38 301 38C261 38 241 43 241 52C241 52 242 54 244 68L308 327L423 327C492 327 527 298 527 241C527 232 522 210 513 174C502 132 497 104 497 89C497 13 556-22 632-22C660-22 687-9 714 16C741 41 755 68 755 96C755 106 750 111 739 111C732 111 726 106 723 95C712 64 698 41 682 28C666 15 651 8 636 8C613 8 601 27 601 64C601 88 604 125 611 176C614 197 615 212 615 223C615 276 587 315 531 339C625 362 739 429 739 531M609 616C629 603 639 581 639 550C639 530 635 507 626 480C599 398 531 357 422 357L316 357L379 610C384 631 392 642 403 643C408 644 428 644 463 644C528 644 566 642 609 616Z"></path></g></g></g></svg></span>
+unchanged. The global file does not count against
+<span class="math inline"><svg aria-label="B" style="vertical-align: 0;" xmlns="http://www.w3.org/2000/svg" width="1.717ex" height="1.545ex" role="img" focusable="false" viewBox="0 -683 759 683"><g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)"><g><g><path d="M756 543C756 634 666 683 568 683L236 683C213 683 203 682 203 659C203 643 223 644 235 644C265 643 283 641 288 640C293 639 295 636 295 631C295 629 294 623 291 613L159 82C154 60 144 47 129 42C122 40 104 39 73 39C52 39 42 31 42 15C42 5 52 0 73 0L426 0C491 0 551 20 608 59C671 102 703 155 703 217C703 296 638 344 567 358C655 379 756 446 756 543M554 644C623 644 658 612 658 547C658 496 638 454 596 420C554 386 507 370 456 370L317 370L377 610C385 644 385 644 427 644M582 299C596 276 603 253 603 228C603 176 583 131 542 94C501 57 455 39 402 39L267 39C257 39 250 39 246 40C240 40 237 42 237 45C237 46 237 49 238 53C269 180 293 276 309 340L493 340C536 340 565 326 582 299Z"></path></g></g></g></svg></span>.</p>
+<h3 id="wrapping-and-the-rendered-message">Wrapping and the rendered
+message</h3>
+<p><code>LoadedAgentsMd::text</code> joins the global instructions, any
+thread instructions, and the project files with blank lines. It inserts
+<code>--- project-doc ---</code> at the first transition to project
+files, so the model can tell personal rules from repository rules.
+<code>UserInstructions</code> then wraps the text in a <code>user</code>
+message. With a global file that says to use British spelling and one
+repository file, the model sees the following; this example is
+constructed from the code, not taken from a test:</p>
+<pre class="text"><code># AGENTS.md instructions for /repo
+
+&lt;INSTRUCTIONS&gt;
+Use British spelling in prose.
+
+--- project-doc ---
+
+Run `just test` before you commit.
+&lt;/INSTRUCTIONS&gt;</code></pre>
+<p>The directory is the working directory of the single project
+environment. When files come from two or more environments, the header
+drops the directory and the body labels each group with “for
+<code>id</code> with root …”.</p>
+<h3 id="when-agents.md-changes">When AGENTS.md changes</h3>
+<p><code>AgentsMdState</code> stores the directory and text as its
+snapshot. If either changes, it re-emits the whole text with the prefix
+“These AGENTS.md instructions replace all previously provided AGENTS.md
+instructions.” If the files disappear, it emits “The previously provided
+AGENTS.md instructions no longer apply.” A snapshot test that changes
+the working directory to a folder with a different AGENTS.md shows the
+second request appending one user message with the new AGENTS.md and
+environment context.</p>
+<h2 id="environment-context">Environment context</h2>
+<p><code>EnvironmentsState</code> renders a
+<code>&lt;environment_context&gt;</code> user message. With one
+environment it holds <code>&lt;cwd&gt;</code> and
+<code>&lt;shell&gt;</code>; with several, an
+<code>&lt;environments&gt;</code> list with one
+<code>&lt;environment&gt;</code> element each. It adds
+<code>&lt;current_date&gt;</code>, <code>&lt;timezone&gt;</code>,
+<code>&lt;network&gt;</code>, and <code>&lt;filesystem&gt;</code> when
+they are known. The config keys <code>include_environment_context</code>
+and <code>include_environment_context_time</code> both default to true;
+setting the first to false removes the block.</p>
+<h2 id="skills-plugins-and-apps-in-brief">Skills, plugins, and apps in
+brief</h2>
+<p>The skills extension contributes the <code>host_skills</code>
+section, which lists available skills inside
+<code>&lt;skills_instructions&gt;</code>. It appends usage guidance only
+when the model sets <code>include_skills_usage_instructions</code>. The
+apps and plugins sections render only when those features are available
+and the model sets <code>include_apps_usage_instructions</code> or
+<code>include_plugin_usage_instructions</code>. <a
+href="ch18-skills-plugins-hooks.html">Chapter 18</a> covers what these
+sections contain and how skills load.</p>
+<h2 id="normalizing-history-before-sending">Normalizing history before
+sending</h2>
+<p><code>ContextManager</code> in
+<code>codex-rs/core/src/context_manager/history.rs</code> keeps history
+as <code>Arc&lt;Vec&lt;ResponseItemEnvelope&gt;&gt;</code>, oldest
+first. Its comment explains the <code>Arc</code>: snapshots “share the
+vector until a caller needs to mutate it, avoiding deep copies.” Before
+a request, the turn loop clones history and calls
+<code>for_prompt</code>, which normalizes the clone and leaves stored
+history as it was.</p>
+<p><code>normalize_history</code> enforces three invariants from its doc
+comment. Every function or custom tool call gets an output;
+<code>ensure_call_outputs_present</code> inserts a synthetic output with
+the text <code>aborted</code> for a call that never finished, for
+example after an interrupt. Every paired output must have a call, so
+<code>remove_orphan_outputs</code> drops strays. Images and audio are
+stripped when the model’s <code>input_modalities</code> do not include
+them. <code>for_prompt</code> then replaces media files that can no
+longer be resolved with text placeholders and projects any rejected
+audio files.</p>
+<p>This pass is a guard at the boundary. History stays a faithful
+record, including half-finished calls, while every request the model
+sees is well formed.</p>
+<h2 id="how-settings-changes-reach-the-model">How settings changes reach
+the model</h2>
+<p>Codex communicates every mid-thread change as appended context. The
+table lists the main cases.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Change</th>
+<th>What gets appended</th>
+<th>Section or mechanism</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Working directory</td>
+<td>New <code>&lt;environment_context&gt;</code></td>
+<td><code>EnvironmentsState</code></td>
+</tr>
+<tr>
+<td>Approval or sandbox policy</td>
+<td>New <code>&lt;permissions instructions&gt;</code></td>
+<td><code>PermissionsState</code></td>
+</tr>
+<tr>
+<td>AGENTS.md text</td>
+<td>Full text with replacement notice</td>
+<td><code>AgentsMdState</code></td>
+</tr>
+<tr>
+<td>Model</td>
+<td><code>&lt;model_switch&gt;</code> developer message</td>
+<td><code>ModelInstructionsState</code></td>
+</tr>
+<tr>
+<td>Reasoning effort</td>
+<td><code>ConfigurationUpdate</code> item</td>
+<td><code>record_reasoning_effort_override</code></td>
+</tr>
+</tbody>
+</table>
+<p>The turn-override snapshot shows the first case and the second
+together. Request 2 resends items 00 to 03 unchanged, then appends:</p>
+<pre class="text"><code>04:message/assistant:
+    turn one complete
+05:message/developer:
+    &lt;PERMISSIONS_INSTRUCTIONS&gt;
+06:message/user:
+    &lt;ENVIRONMENT_CONTEXT&gt;
+07:message/user:
+    second turn with context updates</code></pre>
+<p>A model change produces a <code>&lt;model_switch&gt;</code> block
+that says “The user was previously using a different model” and carries
+the new model’s instructions. In a new window,
+<code>assemble_initial_context</code> puts it first in the developer
+bundle. A switch can also force compaction with the previous model first
+(Chapter 8).</p>
+<p>Reasoning effort has the most careful path. When
+<code>reasoning_effort_override</code> is on, the provider is OpenAI,
+and the model sets <code>supports_reasoning_effort_updates</code>, the
+request’s <code>reasoning.effort</code> stays pinned per model for the
+window. A new effort travels as a harness-authored
+<code>ConfigurationUpdate</code> item in history, and the request
+builder keeps only the latest of several adjacent ones. The module
+comment calls these “cache-preserving effort updates”, and a successful
+compaction retires the pin.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong>
+World-state diffs and initial-context assembly: IMPLEMENTED.
+<code>incremental_tools</code>: STABLE, on by default.
+<code>reasoning_effort_override</code>: STABLE, on by default. AGENTS.md
+discovery with a 32,768-byte default budget: IMPLEMENTED.
+<code>include_environment_context</code>,
+<code>include_environment_context_time</code>, and
+<code>include_permissions_instructions</code>: config keys, default
+true. <code>per_environment_context</code>: UNDER DEVELOPMENT, off. Read
+in code and snapshot tests, not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AGENTS.md ignored</td>
+<td>Untrusted project, budget 0, or no root marker above cwd</td>
+<td>Trust level; <code>project_doc_max_bytes</code>;
+<code>project_root_markers</code></td>
+</tr>
+<tr>
+<td>A nested AGENTS.md ignored</td>
+<td><code>AGENTS.override.md</code> in the same directory wins</td>
+<td>List both files in that directory</td>
+</tr>
+<tr>
+<td>Warning “Loaded only … bytes”</td>
+<td>32 KiB project budget used up</td>
+<td>Trim files or raise <code>project_doc_max_bytes</code></td>
+</tr>
+<tr>
+<td>Model acts on an old directory</td>
+<td>Stale environment message plus a missed diff</td>
+<td>Latest <code>&lt;environment_context&gt;</code> in the rollout</td>
+</tr>
+<tr>
+<td>Unexpected <code>aborted</code> tool output</td>
+<td>Call interrupted before its output</td>
+<td><code>ensure_call_outputs_present</code></td>
+</tr>
+<tr>
+<td>Cache hit rate drops after a change</td>
+<td>A request edited the prefix</td>
+<td>Prefix assertion in <code>prompt_caching.rs</code> tests</td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Source</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Initial context assembly</td>
+<td><code>codex:codex-rs/core/src/session/mod.rs</code></td>
+<td><code>assemble_initial_context</code></td>
+</tr>
+<tr>
+<td>Section registration order</td>
+<td><code>codex:codex-rs/core/src/session/world_state.rs</code></td>
+<td><code>build_world_state_for_step</code></td>
+</tr>
+<tr>
+<td>Section contract and renderers</td>
+<td><code>codex:codex-rs/core/src/context/world_state/mod.rs</code></td>
+<td><code>render_history_diff</code></td>
+</tr>
+<tr>
+<td>Update merging</td>
+<td><code>codex:codex-rs/core/src/context_manager/updates.rs</code></td>
+<td><code>merge_world_state_updates</code></td>
+</tr>
+<tr>
+<td>AGENTS.md discovery</td>
+<td><code>codex:codex-rs/core/src/agents_md.rs</code></td>
+<td><code>candidate_filenames</code></td>
+</tr>
+<tr>
+<td>AGENTS.md change notices</td>
+<td><code>codex:codex-rs/core/src/context/world_state/agents_md.rs</code></td>
+<td><code>REPLACEMENT_NOTICE</code></td>
+</tr>
+<tr>
+<td>History normalization</td>
+<td><code>codex:codex-rs/core/src/context_manager/history.rs</code></td>
+<td><code>normalize_history</code></td>
+</tr>
+<tr>
+<td>Effort updates</td>
+<td><code>codex:codex-rs/core/src/session/reasoning_effort.rs</code></td>
+<td><code>record_reasoning_effort_override</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>What does a section return when nothing changed since its
+snapshot?</strong><br />
+No updates, so nothing is appended and the cached prefix stays
+intact.</p>
+<p><strong>In what order does Codex search for instruction files in one
+directory?</strong><br />
+<code>AGENTS.override.md</code>, then <code>AGENTS.md</code>, then the
+configured fallbacks; only the first one found counts.</p>
+<p><strong>What separates global instructions from project
+instructions?</strong><br />
+The line <code>--- project-doc ---</code> at the first transition to
+project files.</p>
+<p><strong>Why does a call with no output still have an output in the
+request?</strong><br />
+<code>ensure_call_outputs_present</code> adds a synthetic
+<code>aborted</code> output to the normalized copy.</p>
+<p><strong>How does a reasoning-effort change avoid breaking the
+cache?</strong><br />
+The request effort stays pinned, and the change travels as a
+<code>ConfigurationUpdate</code> item appended to history.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch06-model-client.html">&larr; 6. Talking to the Model</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch08-compaction.html">8. Compaction and the Token Budget &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

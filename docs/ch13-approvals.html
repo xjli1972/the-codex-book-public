@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>13. Approvals and Permission Profiles | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+<style>
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+    color: #aaaaaa;
+  }
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+code span.at { color: #7d9029; } /* Attribute */
+code span.bn { color: #40a070; } /* BaseN */
+code span.bu { color: #008000; } /* BuiltIn */
+code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+code span.ch { color: #4070a0; } /* Char */
+code span.cn { color: #880000; } /* Constant */
+code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+code span.dt { color: #902000; } /* DataType */
+code span.dv { color: #40a070; } /* DecVal */
+code span.er { color: #ff0000; font-weight: bold; } /* Error */
+code span.ex { } /* Extension */
+code span.fl { color: #40a070; } /* Float */
+code span.fu { color: #06287e; } /* Function */
+code span.im { color: #008000; font-weight: bold; } /* Import */
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+code span.op { color: #666666; } /* Operator */
+code span.ot { color: #007020; } /* Other */
+code span.pp { color: #bc7a00; } /* Preprocessor */
+code span.sc { color: #4070a0; } /* SpecialChar */
+code span.ss { color: #bb6688; } /* SpecialString */
+code span.st { color: #4070a0; } /* String */
+code span.va { color: #19177c; } /* Variable */
+code span.vs { color: #4070a0; } /* VerbatimString */
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+</style>
+</head>
+<body>
+<nav class="chapnav top"><a class="prev" href="ch12-code-mode-and-more.html">&larr; 12. Code Mode and the Other Tools</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch14-sandboxes.html">14. Operating-System Sandboxes &rarr;</a></nav>
+<main>
+<div class="partbanner"><p class="partname">Part IV. Safety</p><p>Approvals, sandboxes, command rules, network control, and the reviewer that decides what an agent may do on your machine.</p></div>
+<h1 id="approvals-and-permission-profiles">13. Approvals and Permission
+Profiles</h1>
+<div class="bigidea">
+<p>Codex lets the operating-system sandbox carry most of the safety load
+and asks for approval only when a command needs more than the sandbox
+allows. The approval policy decides who may be asked; the permission
+profile decides what the sandbox allows. Every command meets execpolicy
+first, then hooks, then the Guardian when automatic review applies, then
+a person, and an escape from the sandbox always needs a fresh
+decision.</p>
+</div>
+<p>An agent that asks before every command is safe and useless; one that
+never asks is fast and dangerous. Codex resolves the tension with two
+settings. The approval policy, <code>AskForApproval</code>, says when
+the agent may stop and ask. The permission profile,
+<code>PermissionProfile</code>, says what a command can touch when
+nobody is asked: which paths it may read or write and whether it may
+reach the network.</p>
+<p>This chapter follows one tool call from the model’s request to a
+decision: the policies and presets, the approval requirement, the order
+of the deciders, and how a person’s answer returns to the engine. It
+then covers what Codex remembers, what happens after a sandbox denial,
+and how the permission profile replaced the older sandbox policy. <a
+href="ch14-sandboxes.html">Chapter 14</a> explains how each operating
+system enforces the profile.</p>
+<h2 id="the-picture">The picture</h2>
+<figure>
+<img src="img/ch13-approvals.png"
+alt="A tool call passes execpolicy, which sets an approval requirement; a Forbidden requirement returns a rejection, a Skip requirement runs the command in the sandbox, and a needs-approval requirement goes to hooks, then the Guardian, then a person; after a sandboxed run, a denial check can lead to an unsandboxed retry that needs a fresh approval." />
+<figcaption aria-hidden="true">A tool call passes execpolicy, which sets
+an approval requirement; a Forbidden requirement returns a rejection, a
+Skip requirement runs the command in the sandbox, and a needs-approval
+requirement goes to hooks, then the Guardian, then a person; after a
+sandboxed run, a denial check can lead to an unsandboxed retry that
+needs a fresh approval.</figcaption>
+</figure>
+<p>In the top lane, execpolicy rules and the approval policy reduce the
+tool call to one approval requirement. Forbidden goes back to the model
+as a rejection; Skip goes to the sandboxed first attempt. The middle
+lane holds the reviewers in the order the code consults them: hooks, the
+Guardian, a person. In the bottom lane, the first attempt runs under the
+platform sandbox. If it fails and the output looks like a sandbox
+denial, the orchestrator may retry without the sandbox, but only after a
+new approval that the first one does not cover.</p>
+<h2 id="the-approval-policy">The approval policy</h2>
+<h3 id="four-variants">Four variants</h3>
+<p><code>AskForApproval</code> in
+<code>codex-rs/protocol/src/protocol.rs</code> has four variants. Its
+serialized names are the ones you write in <code>config.toml</code>,
+except <code>untrusted</code>: config loading rejects it with the error
+<code>approval_policy = "untrusted" is no longer supported; remove this setting</code>,
+and Codex applies it only by default to a project marked untrusted.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Variant</th>
+<th>Config value</th>
+<th>Doc comment summary</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>UnlessTrusted</code></td>
+<td><code>untrusted</code> (internal)</td>
+<td>For untrusted projects: ask unless an exec policy rule allows the
+command</td>
+</tr>
+<tr>
+<td><code>OnRequest</code></td>
+<td><code>on-request</code></td>
+<td>The model decides when to ask (the default)</td>
+</tr>
+<tr>
+<td><code>Granular(GranularApprovalConfig)</code></td>
+<td><code>{ granular = { ... } }</code></td>
+<td>Per-category allow or auto-reject</td>
+</tr>
+<tr>
+<td><code>Never</code></td>
+<td><code>never</code></td>
+<td>Never ask; failures go back to the model</td>
+</tr>
+</tbody>
+</table>
+<p><code>OnRequest</code> is the <code>#[default]</code> variant. It
+also carries <code>#[serde(alias = "on-failure")]</code>, so an old
+config that names the retired <code>on-failure</code> policy still
+loads, as <code>on-request</code>.</p>
+<h3 id="granular-options">Granular options</h3>
+<p><code>GranularApprovalConfig</code> has five booleans, one per prompt
+category, including Model Context Protocol (MCP) elicitations. The doc
+comment states the rule: a <code>true</code> field lets that category
+reach a reviewer, and a <code>false</code> field rejects the request
+automatically instead of showing it.</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Field</th>
+<th>Prompt category it controls</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>sandbox_approval</code></td>
+<td>Sandbox escalation, including <code>require_escalated</code>
+requests</td>
+</tr>
+<tr>
+<td><code>rules</code></td>
+<td>Prompts from execpolicy <code>prompt</code> rules</td>
+</tr>
+<tr>
+<td><code>skill_approval</code></td>
+<td>Skill script execution (defaults to false)</td>
+</tr>
+<tr>
+<td><code>request_permissions</code></td>
+<td>The <code>request_permissions</code> tool (defaults to false)</td>
+</tr>
+<tr>
+<td><code>mcp_elicitations</code></td>
+<td>MCP elicitation prompts</td>
+</tr>
+</tbody>
+</table>
+<p>A test in <code>codex-rs/core/src/config/config_tests.rs</code>
+writes the inline form:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode toml"><code class="sourceCode toml"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="dt">approval_policy</span> <span class="op">=</span> <span class="op">{ </span><span class="dt">granular</span><span class="op"> =</span> <span class="op">{ </span><span class="dt">sandbox_approval</span><span class="op"> =</span> <span class="cn">false</span><span class="op">, </span><span class="dt">rules</span><span class="op"> =</span> <span class="cn">false</span><span class="op">, </span><span class="dt">request_permissions</span><span class="op"> =</span> <span class="cn">true</span><span class="op">, </span><span class="dt">mcp_elicitations</span><span class="op"> =</span> <span class="cn">false</span><span class="op"> } }</span></span></code></pre></div>
+<p>The field doc for <code>sandbox_approval</code> adds one exception:
+dangerous commands can still request approval within the existing
+permissions. Turning off sandbox approvals blocks escapes from the
+sandbox, not reviews of a forced <code>rm</code>.</p>
+<h3 id="presets">Presets</h3>
+<p>Most users pick a preset instead.
+<code>builtin_approval_presets</code> in
+<code>codex-rs/utils/approval-presets/src/lib.rs</code> pairs a policy
+with a built-in permission profile, for the terminal user interface
+(TUI) and other clients to share.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Preset id</th>
+<th>Label</th>
+<th>Policy</th>
+<th>Permission profile</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>read-only</code></td>
+<td>Read Only</td>
+<td><code>OnRequest</code></td>
+<td><code>:read-only</code></td>
+</tr>
+<tr>
+<td><code>auto</code></td>
+<td>Default</td>
+<td><code>OnRequest</code></td>
+<td><code>:workspace</code></td>
+</tr>
+<tr>
+<td><code>full-access</code></td>
+<td>Full Access</td>
+<td><code>Never</code></td>
+<td><code>:danger-full-access</code> (<code>Disabled</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>The preset is a pair because neither half is safe alone:
+<code>on-request</code> with full access asks only when the model
+chooses to.</p>
+<h2 id="who-decides-and-in-what-order">Who decides, and in what
+order</h2>
+<h3 id="the-requirement">The requirement</h3>
+<p>The shell tool handler asks <code>ExecPolicyManager</code> to reduce
+the command, the approval policy, the permission profile, and the
+requested sandbox override to one <code>ExecApprovalRequirement</code>,
+defined in <code>codex-rs/core/src/tools/sandboxing.rs</code>:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">enum</span> ExecApprovalRequirement <span class="op">{</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// No approval required for this tool call.</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>    Skip <span class="op">{</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>        bypass_sandbox<span class="op">:</span> <span class="dt">bool</span><span class="op">,</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>        proposed_execpolicy_amendment<span class="op">:</span> <span class="dt">Option</span><span class="op">&lt;</span>ExecPolicyAmendment<span class="op">&gt;,</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Approval required for this tool call.</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>    NeedsApproval <span class="op">{</span></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>        reason<span class="op">:</span> <span class="dt">Option</span><span class="op">&lt;</span><span class="dt">String</span><span class="op">&gt;,</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>        proposed_execpolicy_amendment<span class="op">:</span> <span class="dt">Option</span><span class="op">&lt;</span>ExecPolicyAmendment<span class="op">&gt;,</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// A fresh human decision is required for each execution attempt.</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a>    NeedsHumanApproval <span class="op">{</span> reason<span class="op">:</span> <span class="dt">Option</span><span class="op">&lt;</span><span class="dt">String</span><span class="op">&gt;</span> <span class="op">},</span></span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Execution forbidden for this tool call.</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>    Forbidden <span class="op">{</span> reason<span class="op">:</span> <span class="dt">String</span> <span class="op">},</span></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>The mapping from an execpolicy <code>Decision</code> is direct.
+<code>Forbidden</code> becomes <code>Forbidden</code>.
+<code>Allow</code> becomes <code>Skip</code>, and
+<code>bypass_sandbox</code> is true only when an explicit allow rule
+matches every parsed segment of the command. <code>Prompt</code> becomes
+<code>NeedsApproval</code>, unless
+<code>prompt_is_rejected_by_policy</code> turns it into
+<code>Forbidden</code>: any prompt under <code>never</code>, a rule
+prompt when granular <code>rules</code> is false, or a sandbox prompt
+when granular <code>sandbox_approval</code> is false. A managed
+<code>prompt-user</code> decision becomes
+<code>NeedsHumanApproval</code>. <a href="ch15-execpolicy.html">Chapter
+15</a> covers the rule language.</p>
+<p><code>ToolOrchestrator::run</code> in
+<code>codex-rs/core/src/tools/orchestrator.rs</code> acts on the
+requirement. <code>Forbidden</code> returns
+<code>ToolError::Rejected(reason)</code> before anything runs.
+<code>Skip</code> records a decision with source <code>Config</code> and
+goes straight to the first attempt, unless strict automatic review is
+on. Every other requirement calls
+<code>Session::request_approval</code>.</p>
+<h3 id="hooks-then-the-guardian-then-the-user">Hooks, then the Guardian,
+then the user</h3>
+<p><code>request_approval_with_user_prompt</code> in
+<code>codex-rs/core/src/tools/approvals.rs</code> is a chain of
+responsibility. Each link can settle the decision or pass it on, and the
+code fixes the order.</p>
+<ol type="1">
+<li><code>check_approval_requirement</code> runs first. A
+<code>NeedsHumanApproval</code> command is rejected when the session
+requires automatic review, with the message “Managed command policy
+requires human approval, but this session requires automatic
+review.”</li>
+<li><code>run_permission_request_hooks</code> runs the
+<code>PermissionRequest</code> hooks (see <a
+href="ch18-skills-plugins-hooks.html">Chapter 18</a>). A hook deny
+always wins. A hook allow settles the decision, except for
+<code>NeedsHumanApproval</code>, where the code ignores it.</li>
+<li>With no hook verdict, <code>request_reviewer_approval</code> sends
+<code>NeedsHumanApproval</code> straight to the user. Otherwise it calls
+<code>request_guardian_approval</code>.</li>
+<li>The Guardian answers when
+<code>routes_approval_policy_to_guardian</code> is true (the policy is
+<code>on-request</code> or granular, and <code>approvals_reviewer</code>
+is <code>auto_review</code>), or when strict automatic review or managed
+requirements demand it. A Guardian verdict, allow or deny, is final, and
+no user prompt appears. Only when it returns <code>None</code> does the
+request fall through to the user.</li>
+</ol>
+<p>Automatic review is often the default. The
+<code>ApprovalsReviewer</code> enum defaults to <code>User</code>, but
+when <code>approvals_reviewer</code> is unset, config loading in
+<code>codex-rs/core/src/config/mod.rs</code> picks
+<code>AutoReview</code> if four conditions hold: the provider is OpenAI,
+the STABLE <code>guardian_approval</code> flag is on (its default), the
+effective profile is workspace-write, and the policy routes to the
+Guardian. The Default preset with the OpenAI provider meets all four, so
+its prompts go to the Guardian, not to you. The result carries an
+<code>ApprovalResolutionSource</code> of <code>Hook</code>,
+<code>Guardian</code>, or <code>User</code>, which matters after a
+sandbox denial. <a href="ch16-network-guardian.html">Chapter 16</a>
+covers how the Guardian reviews.</p>
+<p>A managed rule shows the chain at work. A test in
+<code>codex-rs/core/tests/suite/scenarios_managed_human_approval_tests.rs</code>
+writes this managed requirement:</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode toml"><code class="sourceCode toml"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="dt">allowed_approvals_reviewers</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;auto_review&quot;</span><span class="op">,</span> <span class="st">&quot;user&quot;</span><span class="op">]</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="kw">[[rules.prefix_rules]]</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="dt">pattern</span> <span class="op">=</span> <span class="op">[{ </span><span class="dt">token</span><span class="op"> =</span> <span class="st">&quot;echo&quot;</span><span class="op"> }]</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="dt">decision</span> <span class="op">=</span> <span class="st">&quot;prompt-user&quot;</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a><span class="dt">justification</span> <span class="op">=</span> <span class="st">&quot;A person must approve this command.&quot;</span></span></code></pre></div>
+<p>Every <code>echo</code> becomes <code>NeedsHumanApproval</code>. A
+hook allow is ignored, and the Guardian is skipped. The user prompt
+carries <code>ExecApprovalKind::HumanCommand</code>, offers only
+approve, deny, and abort, and gets a fresh <code>approval_id</code> on
+each attempt. <code>PendingApproval::validate</code> in
+<code>codex-rs/core/src/state/turn.rs</code> turns any other answer into
+a denial: “Managed command policy requires a one-time human
+approval.”</p>
+<h3 id="how-the-decision-travels">How the decision travels</h3>
+<p>The user path is a request and reply across a channel.
+<code>Session::request_command_approval</code> in
+<code>codex-rs/core/src/session/mod.rs</code> creates a
+<code>tokio::sync::oneshot</code> channel, stores the sender in the turn
+state as a <code>PendingApproval</code> keyed by the approval id, and
+only then emits <code>EventMsg::ExecApprovalRequest</code>. The comment
+fixes the order: “Add the tx_approve callback to the map before sending
+the request.”</p>
+<p>The app server turns the event into a server-to-client JSON-RPC
+request (see <a href="ch21-app-server.html">Chapter 21</a>). For a
+command, the method is
+<code>item/commandExecution/requestApproval</code>; for a patch, it is
+<code>item/fileChange/requestApproval</code>. Trimmed, and with
+illustrative ids, the request looks like this:</p>
+<div class="sourceCode" id="cb4"><pre
+class="sourceCode json"><code class="sourceCode json"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span><span class="dt">&quot;method&quot;</span><span class="fu">:</span> <span class="st">&quot;item/commandExecution/requestApproval&quot;</span><span class="fu">,</span> <span class="dt">&quot;id&quot;</span><span class="fu">:</span> <span class="dv">8</span><span class="fu">,</span></span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a> <span class="dt">&quot;params&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;threadId&quot;</span><span class="fu">:</span> <span class="st">&quot;thr_1&quot;</span><span class="fu">,</span> <span class="dt">&quot;turnId&quot;</span><span class="fu">:</span> <span class="st">&quot;turn_3&quot;</span><span class="fu">,</span> <span class="dt">&quot;itemId&quot;</span><span class="fu">:</span> <span class="st">&quot;call_7&quot;</span><span class="fu">,</span></span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>            <span class="dt">&quot;command&quot;</span><span class="fu">:</span> <span class="st">&quot;cargo test&quot;</span><span class="fu">,</span> <span class="dt">&quot;cwd&quot;</span><span class="fu">:</span> <span class="st">&quot;/repo&quot;</span><span class="fu">,</span></span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>            <span class="dt">&quot;proposedExecpolicyAmendment&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;cargo&quot;</span><span class="ot">,</span> <span class="st">&quot;test&quot;</span><span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a>            <span class="dt">&quot;availableDecisions&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;accept&quot;</span><span class="ot">,</span></span>
+<span id="cb4-6"><a href="#cb4-6" aria-hidden="true" tabindex="-1"></a>              <span class="fu">{</span><span class="dt">&quot;acceptWithExecpolicyAmendment&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;execpolicy_amendment&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;cargo&quot;</span><span class="ot">,</span> <span class="st">&quot;test&quot;</span><span class="ot">]</span><span class="fu">}}</span><span class="ot">,</span></span>
+<span id="cb4-7"><a href="#cb4-7" aria-hidden="true" tabindex="-1"></a>              <span class="st">&quot;cancel&quot;</span><span class="ot">]</span><span class="fu">}}</span></span></code></pre></div>
+<p>The client answers with a <code>decision</code>.
+<code>on_command_execution_request_approval_response</code> in
+<code>codex-rs/app-server/src/bespoke_event_handling.rs</code> maps it
+back to a <code>ReviewDecision</code> and submits
+<code>Op::ExecApproval</code>. The session’s
+<code>resolve_exec_approval</code> removes the
+<code>PendingApproval</code> and sends the decision through the oneshot.
+If the channel closes first, the code returns
+<code>ReviewDecision::Abort</code>, so a lost client fails closed.</p>
+<p><code>ReviewDecision</code> has eight variants. The table maps each
+to its app server v2 name and its effect.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th><code>ReviewDecision</code></th>
+<th>v2 decision</th>
+<th>Effect in the engine</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Approved</code></td>
+<td><code>accept</code></td>
+<td>Run once</td>
+</tr>
+<tr>
+<td><code>ApprovedForSession</code></td>
+<td><code>acceptForSession</code></td>
+<td>Run; cache the key for the session</td>
+</tr>
+<tr>
+<td><code>ApprovedExecpolicyAmendment</code></td>
+<td><code>acceptWithExecpolicyAmendment</code></td>
+<td>Run; save an allow prefix rule</td>
+</tr>
+<tr>
+<td><code>NetworkPolicyAmendment</code></td>
+<td><code>applyNetworkPolicyAmendment</code></td>
+<td>Persist a host allow or deny</td>
+</tr>
+<tr>
+<td><code>Denied { rejection }</code></td>
+<td><code>decline</code></td>
+<td><code>ToolError::Rejected</code>; the turn continues</td>
+</tr>
+<tr>
+<td><code>Abort</code></td>
+<td><code>cancel</code></td>
+<td><code>CodexErr::TurnAborted</code>; the turn stops</td>
+</tr>
+<tr>
+<td><code>TimedOut</code></td>
+<td>(shown as <code>decline</code>)</td>
+<td>Rejection with the auto-review timeout text</td>
+</tr>
+<tr>
+<td><code>ApprovedMcpPolicyAmendment</code></td>
+<td>(shown as <code>decline</code>)</td>
+<td>MCP only; elsewhere a rejection</td>
+</tr>
+</tbody>
+</table>
+<p>The default <code>ReviewDecision</code> is
+<code>Denied { rejection: "denied" }</code>, so a missing decision also
+fails closed. The engine also chooses what a client may offer.
+<code>default_available_decisions</code> in
+<code>codex-rs/protocol/src/approvals.rs</code> offers
+<code>Approved</code>, the prefix amendment when one is proposed, and
+<code>Abort</code> for a command. A network prompt adds
+<code>ApprovedForSession</code> and a host amendment. The TUI renders
+whatever list arrives, such as “Yes, proceed” and “No, and tell Codex
+what to do differently”.</p>
+<h2 id="auto-run-ask-or-reject">Auto-run, ask, or reject</h2>
+<h3 id="no-safe-command-allowlist">No safe-command allowlist</h3>
+<p>At commit <code>081295be9d</code>, Codex keeps no list of commands
+that are safe to run without asking. The phrase “known safe” survives
+only in three test names in
+<code>codex-rs/core/src/exec_policy_tests.rs</code>. When no rule
+matches a command,
+<code>render_decision_for_unmatched_command_for_platform</code> in
+<code>codex-rs/core/src/exec_policy.rs</code> decides, and under
+<code>on-request</code> it leans on the sandbox:</p>
+<div class="sourceCode" id="cb5"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="pp">AskForApproval::</span>OnRequest <span class="op">=&gt;</span> <span class="op">{</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">match</span> file_system_sandbox_policy<span class="op">.</span>kind <span class="op">{</span></span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>        <span class="pp">FileSystemSandboxKind::</span>Unrestricted <span class="op">|</span> <span class="pp">FileSystemSandboxKind::</span>ExternalSandbox <span class="op">=&gt;</span> <span class="op">{</span></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>            <span class="pp">Decision::</span>Allow</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>        <span class="pp">FileSystemSandboxKind::</span>Restricted <span class="op">=&gt;</span> <span class="op">{</span></span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>            <span class="co">// In restricted sandboxes, do not prompt for non-escalated,</span></span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>            <span class="co">// non-dangerous commands; let the sandbox enforce</span></span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>            <span class="co">// restrictions without a user prompt.</span></span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> sandbox_permissions<span class="op">.</span>requests_sandbox_override() <span class="op">{</span></span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a>                <span class="pp">Decision::</span>Prompt</span>
+<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a>            <span class="op">}</span> <span class="cf">else</span> <span class="op">{</span></span>
+<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a>                <span class="pp">Decision::</span>Allow</span>
+<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a>            <span class="op">}</span></span>
+<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span></span>
+<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>An unmatched command under <code>on-request</code> therefore runs
+inside the sandbox with no prompt. It asks only when the model requests
+a sandbox override. The one exception is a dangerous command. On POSIX,
+<code>dangerous_command_match_for_platform</code> in
+<code>codex-rs/shell-command/src/command_safety/is_dangerous_command.rs</code>
+flags exactly one pattern: <code>rm</code> with a force option
+(<code>-f</code>, <code>--force</code>, or a combined flag such as
+<code>-rf</code>). It looks through <code>sudo</code>, past
+<code>env</code> assignments, into the action of a <code>trap</code>,
+and into every literal command of a <code>bash -lc</code> script that
+tree-sitter can parse. Past a wrapper depth of 8 it treats the command
+as dangerous, so deep nesting fails closed. On Windows, a separate set
+of PowerShell checks also applies.</p>
+<h3 id="the-decision-table">The decision table</h3>
+<p>The table shows what happens to common situations under each policy,
+with no execpolicy rule matching unless the row says so. It assumes a
+restricted filesystem, such as the <code>:workspace</code> profile. The
+granular column sets every field to false.</p>
+<table>
+<colgroup>
+<col style="width: 20%" />
+<col style="width: 20%" />
+<col style="width: 20%" />
+<col style="width: 20%" />
+<col style="width: 20%" />
+</colgroup>
+<thead>
+<tr>
+<th>Situation</th>
+<th><code>untrusted</code></th>
+<th><code>on-request</code></th>
+<th><code>granular</code>, all false</th>
+<th><code>never</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Harmless unmatched command</td>
+<td>Ask</td>
+<td>Run sandboxed</td>
+<td>Run sandboxed</td>
+<td>Run sandboxed</td>
+</tr>
+<tr>
+<td>Forced <code>rm</code></td>
+<td>Ask</td>
+<td>Ask</td>
+<td>Ask</td>
+<td>Reject</td>
+</tr>
+<tr>
+<td>Execpolicy <code>prompt</code> rule</td>
+<td>Ask</td>
+<td>Ask</td>
+<td>Reject</td>
+<td>Reject</td>
+</tr>
+<tr>
+<td>Model asks <code>require_escalated</code></td>
+<td>Ask</td>
+<td>Ask</td>
+<td>Reject</td>
+<td>Reject</td>
+</tr>
+<tr>
+<td>Shell command denied by sandbox</td>
+<td>Retry after approval</td>
+<td>Denial to model</td>
+<td>Denial to model</td>
+<td>Denial to model</td>
+</tr>
+<tr>
+<td>Patch denied by sandbox</td>
+<td>Retry after approval</td>
+<td>Retry after approval</td>
+<td>Denial to model</td>
+<td>Denial to model</td>
+</tr>
+<tr>
+<td>Patch outside writable roots</td>
+<td>Ask</td>
+<td>Ask</td>
+<td>Reject</td>
+<td>Reject</td>
+</tr>
+</tbody>
+</table>
+<p>Three cells need a note. The forced <code>rm</code> under granular
+asks because a dangerous command may request review without new
+permissions. The <code>require_escalated</code> rejections under
+granular and <code>never</code> happen earlier, in the unified exec
+handler, with the message “you cannot ask for escalated permissions if
+the approval policy is …”. The patch rows come from
+<code>assess_patch_safety</code> in
+<code>codex-rs/core/src/safety.rs</code> (see <a
+href="ch11-apply-patch.html">Chapter 11</a>). It auto-approves a patch
+whose every target is writable, but still runs it inside the sandbox,
+because, a comment notes, its paths may be “hard links to files outside
+the writable roots.”</p>
+<h2 id="remembering-a-decision">Remembering a decision</h2>
+<h3 id="session-scoped-approvals">Session-scoped approvals</h3>
+<p><code>ApprovalStore</code> in
+<code>codex-rs/core/src/tools/sandboxing.rs</code> is a
+<code>HashMap&lt;String, ReviewDecision&gt;</code> keyed by the JSON
+form of a cache key. <code>with_cached_approval</code> checks the store
+before it asks. It skips the prompt only when every key is already
+<code>ApprovedForSession</code>, and when a user answers
+<code>ApprovedForSession</code> it stores each key separately. A patch
+has one key per file, so approving a three-file patch for the session
+also covers a later patch that touches only one of those files.</p>
+<p>The exec key holds the environment id, the executable, the
+canonicalized command, the working directory, the terminal flag, and the
+requested sandbox permissions, paired with a fingerprint of the
+requirements exec policy. <code>canonicalize_command_for_approval</code>
+in <code>codex-rs/core/src/command_canonicalization.rs</code> reduces
+<code>bash -lc "cargo test"</code> to <code>["cargo", "test"]</code> for
+both <code>/bin/bash -lc</code> and <code>bash -lc</code>, though the
+separate executable field still keeps their keys apart; a complex script
+keeps its exact text behind a <code>__codex_shell_script__</code>
+marker. MCP calls, network access, terminal input, and permission
+requests return no cache keys and always reach a reviewer.</p>
+<h3 id="saved-command-prefixes">Saved command prefixes</h3>
+<p>The stronger memory outlives the session. The model may propose a
+<code>prefix_rule</code> such as <code>["cargo", "test"]</code> when it
+asks for escalation, and Codex derives one itself when its own fallback,
+not a rule, asked for the prompt. If the user picks
+<code>ApprovedExecpolicyAmendment</code>,
+<code>resolve_exec_approval</code> calls
+<code>persist_execpolicy_amendment</code>.
+<code>ExecPolicyManager::append_amendment_and_update</code> takes a
+semaphore and appends one line to
+<code>$CODEX_HOME/rules/default.rules</code> on a blocking thread:</p>
+<pre class="text"><code>prefix_rule(pattern=[&quot;cargo&quot;, &quot;test&quot;], decision=&quot;allow&quot;)</code></pre>
+<p>It then adds the rule to the in-memory policy, and a developer
+message starting “Approved command prefix saved:” tells the model.
+<code>BANNED_PREFIX_SUGGESTIONS</code> stops Codex from proposing a bare
+interpreter such as <code>bash -lc</code>, which would approve
+everything. Note the consequence: an explicit allow rule yields
+<code>Skip { bypass_sandbox: true }</code>, so the saved prefix also
+runs later matches outside the sandbox. A comment in
+<code>exec_policy.rs</code> states the trade: “A reusable allow rule can
+bypass the sandbox on later calls.”</p>
+<h2 id="escalation-after-a-sandbox-denial">Escalation after a sandbox
+denial</h2>
+<p>The first attempt runs under the platform sandbox. When it fails, the
+orchestrator checks for <code>SandboxErr::Denied</code>, which the exec
+layer raises when <code>is_likely_sandbox_denied</code> sees a non-zero
+exit and a telltale keyword such as “operation not permitted” (see <a
+href="ch14-sandboxes.html">Chapter 14</a>). The orchestrator then
+decides whether to offer an unsandboxed retry.</p>
+<p>The shell runtime uses the default
+<code>wants_no_sandbox_approval</code>, which returns true for
+<code>untrusted</code>, false for <code>on-request</code> and
+<code>never</code>, and the <code>sandbox_approval</code> field for
+granular. So under <code>on-request</code> or <code>never</code>, a
+shell command that the sandbox denied is never retried without the
+sandbox. The model gets the denial, with its original output, and must
+try another approach or ask for escalation explicitly. The one exception
+is a network denial from the managed proxy under <code>on-request</code>
+(see <a href="ch16-network-guardian.html">Chapter 16</a>). The
+apply_patch runtime overrides the method to return true for
+<code>on-request</code> too, so a denied patch can be retried after
+approval under the default preset.</p>
+<p>When a retry is allowed, the prompt reason is the fixed string
+“command failed; retry without sandbox?”, or
+<code>Network access to "&lt;host&gt;" is blocked by policy.</code> for
+a proxy denial. The second attempt runs with
+<code>SandboxType::None</code>, and the code rewrites the approval
+action’s <code>sandbox_permissions</code> to
+<code>RequireEscalated</code> so that the reviewer, and the session
+cache, see the escalation that will actually run. Whether the retry
+needs a second prompt depends on who approved the first attempt:</p>
+<div class="sourceCode" id="cb7"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="co">// Human and policy approvals keep their existing retry scope. A</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="co">// Guardian verdict only covers the authority of the reviewed action.</span></span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="kw">let</span> retry_preapproved <span class="op">=</span> <span class="op">!</span>human_once</span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>    <span class="op">&amp;&amp;</span> <span class="pp">matches!</span>(</span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>        initial_approval_source<span class="op">,</span></span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>        <span class="cn">Some</span>(<span class="pp">ApprovalResolutionSource::</span>User <span class="op">|</span> <span class="pp">ApprovalResolutionSource::</span>Hook)</span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>    )<span class="op">;</span></span></code></pre></div>
+<p>A user or hook approval carries over, so an <code>untrusted</code>
+user who approved <code>make install</code> is not asked twice. A
+Guardian approval does not: the Guardian judged a sandboxed command, so
+the retry goes back through review. A <code>NeedsHumanApproval</code>
+approval never carries over either. This is the
+fresh-authority-per-escalation pattern: every widening of power needs a
+decision made with that power in view.</p>
+<h2 id="the-sandbox-policy">The sandbox policy</h2>
+<p><code>SandboxPolicy</code> in
+<code>codex-rs/protocol/src/protocol.rs</code> is the older description
+of what a command may touch. It survives behind the legacy
+<code>sandbox_mode</code> setting.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Variant</th>
+<th>Disk</th>
+<th>Network</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>DangerFullAccess</code></td>
+<td>Full read and write</td>
+<td>Full</td>
+</tr>
+<tr>
+<td><code>ReadOnly { network_access }</code></td>
+<td>Read only</td>
+<td>Off unless <code>network_access</code></td>
+</tr>
+<tr>
+<td><code>WorkspaceWrite { writable_roots, ... }</code></td>
+<td>Read all; write roots</td>
+<td>Off unless <code>network_access</code></td>
+</tr>
+<tr>
+<td><code>ExternalSandbox { network_access }</code></td>
+<td>Full; caller isolates</td>
+<td>As configured</td>
+</tr>
+</tbody>
+</table>
+<p><code>WorkspaceWrite</code> always adds defaults to its configured
+<code>writable_roots</code>: the current working directory,
+<code>/tmp</code> on Unix unless <code>exclude_slash_tmp</code> is set,
+and <code>$TMPDIR</code> unless <code>exclude_tmpdir_env_var</code> is
+set. Each root becomes a <code>WritableRoot</code>, and
+<code>is_path_writable</code> refuses a path under any of its
+<code>read_only_subpaths</code>.
+<code>default_read_only_subpaths_for_writable_root</code> fills that
+list from four protected metadata names,
+<code>PROTECTED_METADATA_PATH_NAMES</code> in
+<code>codex-rs/protocol/src/permissions.rs</code>: <code>.git</code>
+(and the real gitdir when <code>.git</code> is a pointer file),
+<code>.agents</code>, <code>.codex</code>, and <code>.aws</code>. The
+comment on <code>.aws</code> gives the threat: “AWS profiles can select
+credential helpers that the application executes.” For the working
+directory, <code>.codex</code> is protected even before it exists, so
+creating it still goes through approval.</p>
+<h2 id="permission-profiles">Permission profiles</h2>
+<h3 id="the-type">The type</h3>
+<p><code>PermissionProfile</code> in
+<code>codex-rs/protocol/src/models.rs</code> is the current form. Its
+doc comment calls it the “canonical active runtime permissions for a
+conversation, turn, or command.”</p>
+<div class="sourceCode" id="cb8"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="kw">pub</span> <span class="kw">enum</span> PermissionProfile <span class="op">{</span></span>
+<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Codex owns sandbox construction for this profile.</span></span>
+<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a>    Managed <span class="op">{</span></span>
+<span id="cb8-4"><a href="#cb8-4" aria-hidden="true" tabindex="-1"></a>        file_system<span class="op">:</span> ManagedFileSystemPermissions<span class="op">,</span></span>
+<span id="cb8-5"><a href="#cb8-5" aria-hidden="true" tabindex="-1"></a>        network<span class="op">:</span> NetworkSandboxPolicy<span class="op">,</span></span>
+<span id="cb8-6"><a href="#cb8-6" aria-hidden="true" tabindex="-1"></a>    <span class="op">},</span></span>
+<span id="cb8-7"><a href="#cb8-7" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Do not apply an outer sandbox.</span></span>
+<span id="cb8-8"><a href="#cb8-8" aria-hidden="true" tabindex="-1"></a>    Disabled<span class="op">,</span></span>
+<span id="cb8-9"><a href="#cb8-9" aria-hidden="true" tabindex="-1"></a>    <span class="co">/// Filesystem isolation is enforced by an external caller.</span></span>
+<span id="cb8-10"><a href="#cb8-10" aria-hidden="true" tabindex="-1"></a>    External <span class="op">{</span> network<span class="op">:</span> NetworkSandboxPolicy <span class="op">},</span></span>
+<span id="cb8-11"><a href="#cb8-11" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<p>A managed filesystem is a list of entries, each a path, a special
+path, or a glob with an access mode of <code>read</code>,
+<code>write</code>, or <code>deny</code>. When two equally specific
+entries name the same path, the doc comment on
+<code>FileSystemAccessMode</code> says <code>deny</code> beats
+<code>write</code> and <code>write</code> beats <code>read</code>.
+Special paths such as <code>:root</code>, <code>:minimal</code>,
+<code>:workspace_roots</code>, <code>:tmpdir</code>, and
+<code>:slash_tmp</code> stand for locations that differ per machine. An
+unknown special path from a newer Codex parses as
+<code>FileSystemSpecialPath::Unknown</code> and is ignored with a
+warning; the doc comment records that Codex 0.112.0 rejected such values
+and broke newer configs.</p>
+<h3 id="catalog-selection-and-resolution">Catalog, selection, and
+resolution</h3>
+<p>Three profiles are built in: <code>:read-only</code>,
+<code>:workspace</code>, and <code>:danger-full-access</code>. You
+define more under <code>[permissions.&lt;id&gt;]</code> and select one
+with <code>default_permissions</code>. This example is the fixture in
+<code>config_toml_deserializes_permission_profiles</code>, trimmed:</p>
+<div class="sourceCode" id="cb9"><pre
+class="sourceCode toml"><code class="sourceCode toml"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a><span class="dt">default_permissions</span> <span class="op">=</span> <span class="st">&quot;dev&quot;</span></span>
+<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a><span class="kw">[permissions.dev]</span></span>
+<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a><span class="dt">description</span> <span class="op">=</span> <span class="st">&quot;Day-to-day workspace access.&quot;</span></span>
+<span id="cb9-5"><a href="#cb9-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-6"><a href="#cb9-6" aria-hidden="true" tabindex="-1"></a><span class="kw">[permissions.dev.workspace_roots]</span></span>
+<span id="cb9-7"><a href="#cb9-7" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;~/code/openai&quot;</span> <span class="op">=</span> <span class="cn">true</span></span>
+<span id="cb9-8"><a href="#cb9-8" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;~/code/ignored&quot;</span> <span class="op">=</span> <span class="cn">false</span></span>
+<span id="cb9-9"><a href="#cb9-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-10"><a href="#cb9-10" aria-hidden="true" tabindex="-1"></a><span class="kw">[permissions.dev.filesystem]</span></span>
+<span id="cb9-11"><a href="#cb9-11" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;:minimal&quot;</span> <span class="op">=</span> <span class="st">&quot;read&quot;</span></span>
+<span id="cb9-12"><a href="#cb9-12" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;/tmp/secret.env&quot;</span> <span class="op">=</span> <span class="st">&quot;deny&quot;</span></span>
+<span id="cb9-13"><a href="#cb9-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-14"><a href="#cb9-14" aria-hidden="true" tabindex="-1"></a><span class="kw">[permissions.dev.filesystem.&quot;</span><span class="dt">:workspace_roots&quot;</span><span class="kw">]</span></span>
+<span id="cb9-15"><a href="#cb9-15" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;.&quot;</span> <span class="op">=</span> <span class="st">&quot;write&quot;</span></span>
+<span id="cb9-16"><a href="#cb9-16" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;docs&quot;</span> <span class="op">=</span> <span class="st">&quot;read&quot;</span></span>
+<span id="cb9-17"><a href="#cb9-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-18"><a href="#cb9-18" aria-hidden="true" tabindex="-1"></a><span class="kw">[permissions.dev.network]</span></span>
+<span id="cb9-19"><a href="#cb9-19" aria-hidden="true" tabindex="-1"></a><span class="dt">enabled</span> <span class="op">=</span> <span class="cn">true</span></span>
+<span id="cb9-20"><a href="#cb9-20" aria-hidden="true" tabindex="-1"></a><span class="dt">mode</span> <span class="op">=</span> <span class="st">&quot;full&quot;</span></span>
+<span id="cb9-21"><a href="#cb9-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-22"><a href="#cb9-22" aria-hidden="true" tabindex="-1"></a><span class="kw">[permissions.dev.network.domains]</span></span>
+<span id="cb9-23"><a href="#cb9-23" aria-hidden="true" tabindex="-1"></a><span class="dt">&quot;openai.com&quot;</span> <span class="op">=</span> <span class="st">&quot;allow&quot;</span></span></code></pre></div>
+<p>Resolution runs in <code>compile_permission_profile</code> in
+<code>codex-rs/core/src/config/permissions.rs</code>. A name that starts
+with <code>:</code> resolves to a built-in. Any other name goes through
+<code>resolve_profile</code>, which follows <code>extends</code> links
+parent first, so child keys override parent keys, and reports a cycle by
+name. A profile may extend <code>:read-only</code> or
+<code>:workspace</code>, but not <code>:danger-full-access</code>. The
+enabled workspace roots are resolved, deduplicated, and materialized
+into the filesystem policy. When no <code>default_permissions</code> is
+set, <code>derive_permission_profile</code> falls back to the legacy
+<code>sandbox_mode</code>, which defaults to <code>read-only</code>. A
+trusted or untrusted project raises that default to
+<code>workspace-write</code>.</p>
+<p>Clients see the choices through
+<code>permission_profile_catalog</code> in
+<code>codex-rs/core/src/config/permission_profile_catalog.rs</code>. It
+lists the three built-ins first, then the user profiles, each with an
+<code>allowed</code> flag computed against managed requirements (see <a
+href="ch25-config-auth.html">Chapter 25</a>).
+<code>PermissionProfileState</code> then holds the selected profile for
+a session inside a <code>Constrained</code> wrapper, so a later change
+that the requirements forbid fails instead of applying.</p>
+<div class="status">
+<p><strong>Status at commit <code>081295be9d</code>.</strong>
+<code>AskForApproval</code>, presets, the approval chain, session
+caching, and saved prefixes: IMPLEMENTED.
+<code>guardian_approval</code>: STABLE, on by default.
+<code>write_stdin_approval</code>: STABLE, on.
+<code>exec_permission_approvals</code> (the
+<code>with_additional_permissions</code> override) and
+<code>request_permissions_tool</code>: UNDER DEVELOPMENT, off. Windows
+PowerShell danger checks: PLATFORM-SPECIFIC. Read in code, not run.</p>
+</div>
+<h2 id="what-breaks">What breaks</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A command fails with “Operation not permitted” and the model gives
+up</td>
+<td><code>on-request</code> never retries a shell command
+unsandboxed</td>
+<td>Use granular <code>sandbox_approval = true</code>;
+<code>wants_no_sandbox_approval</code></td>
+</tr>
+<tr>
+<td>“approval required by policy, but AskForApproval is set to
+Never”</td>
+<td>A <code>prompt</code> rule under <code>never</code>; a forced
+<code>rm</code> gets “rm -f style commands are not permitted”
+instead</td>
+<td><code>codex execpolicy check</code> (Chapter 15)</td>
+</tr>
+<tr>
+<td>“Managed command policy requires human approval, but this session
+requires automatic review.”</td>
+<td>A <code>prompt-user</code> rule plus a required auto review</td>
+<td><code>allowed_approvals_reviewers</code> in requirements</td>
+</tr>
+<tr>
+<td>Writes to <code>.git/hooks</code> or <code>.codex/config.toml</code>
+fail inside the workspace</td>
+<td>Protected metadata names stay read-only</td>
+<td><code>PROTECTED_METADATA_PATH_NAMES</code></td>
+</tr>
+<tr>
+<td>A saved prefix now runs outside the sandbox</td>
+<td>An explicit allow rule sets <code>bypass_sandbox</code></td>
+<td><code>$CODEX_HOME/rules/default.rules</code></td>
+</tr>
+<tr>
+<td>“Don’t ask again” never appears for a command</td>
+<td>The prefix is banned or a rule already matched</td>
+<td><code>BANNED_PREFIX_SUGGESTIONS</code></td>
+</tr>
+<tr>
+<td>Config fails: “cannot extend unsupported built-in profile”</td>
+<td><code>extends = ":danger-full-access"</code></td>
+<td><code>extensible_builtin_parent_profile</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="code-map">Code map</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>What it is</th>
+<th>Path</th>
+<th>Identifier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Approval policy and decisions</td>
+<td><code>codex:codex-rs/protocol/src/protocol.rs</code></td>
+<td><code>AskForApproval</code></td>
+</tr>
+<tr>
+<td>Approval requirement and session cache</td>
+<td><code>codex:codex-rs/core/src/tools/sandboxing.rs</code></td>
+<td><code>ExecApprovalRequirement</code></td>
+</tr>
+<tr>
+<td>Hook, Guardian, user chain</td>
+<td><code>codex:codex-rs/core/src/tools/approvals.rs</code></td>
+<td><code>request_approval_with_user_prompt</code></td>
+</tr>
+<tr>
+<td>First attempt and escalated retry</td>
+<td><code>codex:codex-rs/core/src/tools/orchestrator.rs</code></td>
+<td><code>retry_preapproved</code></td>
+</tr>
+<tr>
+<td>Unmatched-command fallback</td>
+<td><code>codex:codex-rs/core/src/exec_policy.rs</code></td>
+<td><code>render_decision_for_unmatched_command_for_platform</code></td>
+</tr>
+<tr>
+<td>Forced <code>rm</code> classifier</td>
+<td><code>codex:codex-rs/shell-command/src/command_safety/is_dangerous_command.rs</code></td>
+<td><code>dangerous_command_match_for_platform</code></td>
+</tr>
+<tr>
+<td>Oneshot approval request</td>
+<td><code>codex:codex-rs/core/src/session/mod.rs</code></td>
+<td><code>request_command_approval</code></td>
+</tr>
+<tr>
+<td>Permission profile resolution</td>
+<td><code>codex:codex-rs/core/src/config/permissions.rs</code></td>
+<td><code>compile_permission_profile</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="recall-check">Recall check</h2>
+<p><strong>Under <code>on-request</code>, what happens to a harmless
+command that no rule matches?</strong><br />
+It runs inside the sandbox with no prompt; Codex has no safe-command
+allowlist at this commit.</p>
+<p><strong>In what order do the deciders run?</strong><br />
+<code>PermissionRequest</code> hooks, then the Guardian (normally for
+<code>on-request</code> or granular with <code>auto_review</code>; its
+verdict is final), then the user.</p>
+<p><strong>How does a <code>prompt-user</code> rule change that
+order?</strong><br />
+It produces <code>NeedsHumanApproval</code>, which ignores a hook allow,
+skips the Guardian, and accepts only approve, deny, or abort.</p>
+<p><strong>Why does a Guardian approval not cover the unsandboxed
+retry?</strong><br />
+The Guardian judged the sandboxed command, so
+<code>retry_preapproved</code> counts only user and hook approvals.</p>
+<p><strong>What does saving a command prefix do besides skipping future
+prompts?</strong><br />
+It appends an allow rule to <code>default.rules</code>, and an explicit
+allow rule lets matching commands bypass the sandbox.</p>
+</main>
+<nav class="chapnav bottom"><a class="prev" href="ch12-code-mode-and-more.html">&larr; 12. Code Mode and the Other Tools</a><a class="toc" href="index.html">Contents</a><a class="next" href="ch14-sandboxes.html">14. Operating-System Sandboxes &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>

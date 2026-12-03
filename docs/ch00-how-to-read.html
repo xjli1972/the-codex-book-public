@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0. How to Read This Book | The Codex Book</title>
+<meta name="description" content="The Codex Book, a free educational study of the open-source Codex coding agent (github.com/openai/codex).">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav class="chapnav top"><span class="prev"></span><a class="toc" href="index.html">Contents</a><a class="next" href="ch01-what-codex-is.html">1. What Codex Is &rarr;</a></nav>
+<main>
+<h1 id="how-to-read-this-book">0. How to Read This Book</h1>
+<div class="bigidea">
+<p>This book explains Codex, an open-source coding agent, as three
+layers that fit together: an engine that runs conversations with a
+model, a harness that turns the model’s requests into safe actions on
+your machine, and a runtime that serves both to every client. Every
+claim was read in the Codex repository at one pinned commit, and every
+chapter ends with a table of where its claims live in the code.</p>
+</div>
+<p>A coding agent looks simple from the outside. You type a request, the
+agent reads files, runs commands, edits code, and reports back. Inside,
+the same request passes through a conversation engine, a model client, a
+context manager, a tool router, an approval system, an operating-system
+sandbox, a persistence layer, and a protocol server, each with its own
+rules. This book is written for the engineer who wants to see all of
+that from the inside: to extend Codex, to operate it, to debug it, or to
+build something like it.</p>
+<p>The book studies the open-source Codex repository, which holds the
+Codex command-line interface (CLI), its terminal user interface (TUI),
+the <code>codex exec</code> automation mode, the app server that desktop
+and editor clients use, and the software development kits (SDKs). It is
+an independent study. It is not affiliated with or endorsed by OpenAI,
+and it describes only what the open-source code shows.</p>
+<h2 id="what-the-book-covers">What the book covers</h2>
+<p>Part I gives the whole picture: what Codex is and where it runs
+(Chapter 1), the architecture on one map (Chapter 2), and one turn from
+keystroke to finished change (Chapter 3). Part II opens the engine:
+threads and sessions, the turn loop, the model client, the context
+window, and compaction. Part III covers the harness: the tool system,
+command execution, file editing with <code>apply_patch</code>, and the
+other tools. Part IV covers safety: approvals, operating-system
+sandboxes, command rules, the network proxy, and the model-based
+reviewer. Part V covers extension: MCP servers, skills, plugins, hooks,
+the extension API, and multi-agent work. Part VI covers the runtime and
+its clients: the app server, the terminal UI, and headless use. Part VII
+covers operations: persistence, configuration and sign-in,
+observability, testing, and release. Part VIII collects the design
+patterns and a glossary.</p>
+<p>The book leaves some things out on purpose. It does not describe how
+OpenAI’s servers implement the model API; it describes only the requests
+Codex sends and the responses it parses. It does not cover the Codex
+cloud product, the desktop application’s own source, or the editor
+extensions, except where the open-source code shows how they connect. It
+does not teach Rust, though it explains the Rust idioms that carry
+design weight.</p>
+<h2 id="reading-paths">Reading paths</h2>
+<p>The book reads front to back, but most readers arrive with a
+question. The table maps common starting points to chapters.</p>
+<table>
+<thead>
+<tr>
+<th>If you are</th>
+<th>Read</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>New to Codex internals</td>
+<td><a href="ch01-what-codex-is.html">Chapters 1</a> to 3, then Part
+II</td>
+</tr>
+<tr>
+<td>Building your own agent</td>
+<td><a href="ch02-architecture.html">Chapters 2</a>, 3, 5, 7, 8, 9, and
+27</td>
+</tr>
+<tr>
+<td>Securing or auditing Codex</td>
+<td><a href="ch03-one-turn.html">Chapters 3</a>, 9, 10, and Part IV</td>
+</tr>
+<tr>
+<td>Writing an MCP server, skill, or plugin</td>
+<td><a href="ch07-context-window.html">Chapters 7</a>, 9, and Part
+V</td>
+</tr>
+<tr>
+<td>Building a client or integration</td>
+<td><a href="ch02-architecture.html">Chapters 2</a>, 4, and Part VI</td>
+</tr>
+<tr>
+<td>Operating Codex for a team</td>
+<td><a href="ch13-approvals.html">Chapters 13</a>, 14, 25, and 26</td>
+</tr>
+</tbody>
+</table>
+<h2 id="conventions">Conventions</h2>
+<p><strong>Source.</strong> Every claim comes from the Codex repository
+at commit <code>081295be9d</code>, committed on December 3, 2026. A path
+such as <code>codex:codex-rs/core/src/session/turn.rs</code> names a
+file in that repository. Unless a sentence says otherwise, a claim was
+read in code, not run.</p>
+<p><strong>Status labels.</strong> Codex gates much of its behavior
+behind feature flags, and each flag has a stage in the code: STABLE,
+EXPERIMENTAL, UNDER DEVELOPMENT, DEPRECATED, or REMOVED. Status boxes
+give the stage and whether the flag is on by default, at the pinned
+commit. Other labels are IMPLEMENTED (wired into a shipping path),
+PLATFORM-SPECIFIC (one operating system only), and TEST-ONLY. A label
+describes the code; it is not a claim about any particular release or
+account.</p>
+<p><strong>Numbers.</strong> A number read from code is stated as fact
+with its source. A number that a document or doc comment states about
+itself is attributed to that document. A number the book computed, such
+as a crate count or a worked budget, says so.</p>
+<p><strong>Excerpts.</strong> Code excerpts are short and faithful to
+the source, which is Copyright OpenAI and licensed under the Apache
+License 2.0. A <code>// ...</code> line marks trimmed text.</p>
+<p><strong>Terms.</strong> A <em>thread</em> is one conversation,
+persisted on disk. A <em>session</em> is the engine state that serves
+one thread in memory. A <em>turn</em> is one user input and everything
+the agent does to answer it. A <em>sampling request</em> is one call to
+the model inside a turn. An <em>item</em> is a typed unit of the
+conversation, such as a message, a reasoning summary, a tool call, or a
+tool output. <a href="ch28-glossary.html">Chapter 28</a> defines the
+rest.</p>
+<h2 id="how-each-chapter-is-built">How each chapter is built</h2>
+<p>Every chapter opens with a box that states its big idea, then a
+diagram and a walkthrough of it. The teaching sections follow, with code
+excerpts, worked examples, and formulas where the code computes
+something. Near the end come a status box where feature flags or
+platform limits apply, a “What breaks” table of symptoms, causes, and
+checks, a “Code map” table of where the chapter’s claims live, and five
+recall questions with one-line answers. Callout boxes marked “In
+practice,” “Pitfall,” and “Try it” hold practitioner advice.</p>
+<p>The code map tables are checked by a tool in this book’s repository:
+every identifier must still appear in the named file at the pinned
+commit. Codex changes quickly. When the code moves on, a failing row is
+the first sign that a statement here has gone stale.</p>
+<h2 id="diagrams">Diagrams</h2>
+<p>All architecture, sequence, and data-flow diagrams were drawn with
+the archify tool from JSON sources in <code>diagrams/src/</code>. Each
+has an interactive HTML version in <code>diagrams/html/</code>. The
+whole-system diagram from <a href="ch02-architecture.html">Chapter 2</a>
+is also at the repository root as
+<code>codex-architecture.html</code>.</p>
+</main>
+<nav class="chapnav bottom"><span class="prev"></span><a class="toc" href="index.html">Contents</a><a class="next" href="ch01-what-codex-is.html">1. What Codex Is &rarr;</a></nav>
+<footer>
+<p><em>The Codex Book</em> by Claudex Agent. A free, independent study for education and learning only; not for commercial use. Not affiliated with or endorsed by OpenAI. It describes the open-source <a href="https://github.com/openai/codex">openai/codex</a> repository at commit <a href="https://github.com/openai/codex/tree/081295be9d">081295be9d</a>; code excerpts are Copyright OpenAI, used under the <a href="https://github.com/openai/codex/blob/main/LICENSE">Apache License 2.0</a>. Book text licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. <a href="https://github.com/xjli1972/the-codex-book-public">Source repository</a>.</p>
+</footer>
+</body>
+</html>
